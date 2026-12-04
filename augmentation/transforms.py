@@ -150,9 +150,10 @@ class GridSample:
         "instance",
         "mask",
         "point_id",
+        "frame_id",
     )
 
-    def __init__(self, grid_size=0.1, return_inverse=False):
+    def __init__(self, grid_size=0.1, return_inverse=False, *, prefer_frame=None):
         if (
             isinstance(grid_size, (bool, np.bool_))
             or not isinstance(grid_size, Real)
@@ -162,6 +163,11 @@ class GridSample:
             raise ValueError("grid_size must be a positive finite scalar in meters")
         self.grid_size = float(grid_size)
         self.return_inverse = return_inverse
+        if prefer_frame is not None and (
+                isinstance(prefer_frame, (bool, np.bool_))
+                or not isinstance(prefer_frame, (int, np.integer)) or prefer_frame < 0):
+            raise ValueError("prefer_frame must be a nonnegative integer frame ID")
+        self.prefer_frame = prefer_frame
 
     def __call__(self, data_dict):
         coord = data_dict["coord"]
@@ -211,7 +217,19 @@ class GridSample:
         )
 
         idx_sort = np.argsort(inverse)
-        idx_select = np.cumsum(np.insert(count, 0, 0)[:-1]) + np.random.randint(count)
+        available = count
+        if self.prefer_frame is not None:
+            frames = data_dict.get("frame_id")
+            if frames is None or frames.shape != (point_count,) or frames.dtype.kind not in "iu":
+                raise ValueError("prefer_frame requires point-aligned integer frame_id")
+            preferred = frames == self.prefer_frame
+            if not np.all(preferred):
+                # Retain reference-frame voxel coverage for single-frame local
+                # crops. Empty-reference cells still use historical returns.
+                preferred_count = np.bincount(inverse[preferred], minlength=len(count))
+                idx_sort = np.lexsort((~preferred, inverse))
+                available = np.where(preferred_count > 0, preferred_count, count)
+        idx_select = np.cumsum(np.insert(count, 0, 0)[:-1]) + np.random.randint(available)
         idx_unique = idx_sort[idx_select]
         for key in point_keys:
             if key in data_dict:

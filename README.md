@@ -15,12 +15,20 @@ The four downstream evaluations for the original-LR RGB model at epoch 42 are
 prepared in [experiments/job2245_rgb_epoch42_evaluation](experiments/job2245_rgb_epoch42_evaluation/README.md).
 The matching lower-LR RGB epoch-42 evaluations are prepared in
 [experiments/job2281_rgb_low_lr_epoch42_evaluation](experiments/job2281_rgb_low_lr_epoch42_evaluation/README.md).
+The original high-LR RGB job 2245 has a
+[prepared continuation](experiments/job2245_rgb_resume/README.md) from its
+complete step-127,941 checkpoint to the original 80-epoch target.
 The initial four-channel SSL experiment and its recovery (jobs 1785 and 2067)
 have a [consolidated record](/projects/nedevschi/andreii/sonata-lite/runs/ssl1785-2067-consolidated/PUBLICATION.md)
 and [one canonical W&B analysis run](https://forge.coreweave.com/wandb/iojaandrei11-chutzpah/sonata-lite/runs/3f01a2e47e55409f).
-The discussion of four-full-H200 distributed training, batch/LR implications
-and the current implementation gaps is saved in
+The distributed SSL implementation, full-H200/MIG71 launchers, global-batch
+semantics, synchronization and checkpoint recovery are documented in
 [README_DISTRIBUTED_TRAINING.md](README_DISTRIBUTED_TRAINING.md).
+The proposed nuScenes/AV2 data mixture, official-recipe comparison and local
+AV2 audit are documented in
+[experiments/nuscenes_av2_mixture](experiments/nuscenes_av2_mixture/README.md).
+The implemented AV2/mixed SSL loaders, point budget and optional temporal
+aggregation are described in [datasets/README_AV2.md](datasets/README_AV2.md).
 
 ## Single-keyframe nuScenes reader
 
@@ -154,6 +162,8 @@ Pass `--checkpoint /path/to/last.pt` to color sampled voxels by backbone feature
 PCA or click a voxel to see its feature similarity to the rest of the view.
 See the [viewer guide](visualization/README.md) for dataset selection, checkpoint
 options, and displaying views that have already been generated.
+AV2 Sensor scans are supported with `--dataset av2 --split train`; the guide
+includes a [cached RGB scene example](visualization/README.md#av2-scene-with-cached-camera-rgb).
 
 ## SSL training
 

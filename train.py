@@ -38,6 +38,71 @@ def training_stop_signals(trainer):
             signal.signal(signum, handler)
 
 
+def _dataset_leaves(dataset, parser):
+    """Visit leaf source configs without manufacturing mixed-dataset keys."""
+    if not isinstance(dataset, dict):
+        parser.error("dataset and source dataset configurations must be JSON objects")
+    if dataset.get("type") == "MixedSSLDataset":
+        sources = dataset.get("sources")
+        if not isinstance(sources, list) or not sources:
+            parser.error("MixedSSLDataset requires a nonempty sources list")
+        for source in sources:
+            if not isinstance(source, dict) or "dataset" not in source:
+                parser.error("Each mixture source must provide its own dataset configuration")
+            yield from _dataset_leaves(source["dataset"], parser)
+    else:
+        yield dataset
+
+
+def _dataset_cli_overrides(config, args, parser):
+    dataset = config["dataset"]
+    source_overrides = ("dataroot", "version", "split", "max_samples")
+    if dataset.get("type") == "MixedSSLDataset" and any(
+            getattr(args, key) is not None for key in source_overrides):
+        parser.error("For MixedSSLDataset, set dataroot/version/split/max_samples in each source's dataset/reader configuration")
+    if args.max_points is not None and args.max_points < 1:
+        parser.error("--max-points must be a positive integer")
+    for leaf in _dataset_leaves(dataset, parser):
+        kind = leaf.get("type")
+        if kind == "OutdoorSSLDataset":
+            reader = leaf.get("reader")
+            if any(getattr(args, key) is not None for key in ("dataroot", "version", "split")):
+                if not isinstance(reader, dict):
+                    parser.error("OutdoorSSLDataset overrides require an explicit reader configuration")
+                for key in ("dataroot", "version"):
+                    value = getattr(args, key)
+                    if value is not None:
+                        if key == "version" and reader.get("type") == "AV2Reader":
+                            parser.error("AV2Reader has no metadata --version; select its --split instead")
+                        reader[key] = value
+                if args.split is not None:
+                    leaf["split"] = args.split
+                    if reader.get("type") == "AV2Reader":
+                        reader["split"] = args.split
+            if args.max_samples is not None:
+                leaf["max_samples"] = args.max_samples
+        else:
+            if kind == "AV2SSLDataset" and args.version is not None:
+                parser.error("AV2SSLDataset has no metadata --version; select its --split instead")
+            for key in source_overrides:
+                value = getattr(args, key)
+                if value is not None:
+                    leaf[key] = value
+        augmentation = leaf.get("augmentation")
+        if augmentation is None and args.max_points is not None:
+            augmentation = leaf["augmentation"] = {"type": "NuScenesSSLViews"}
+        if augmentation is not None:
+            if not isinstance(augmentation, dict):
+                parser.error("Leaf dataset augmentation must be a JSON object")
+            if args.max_points is not None:
+                augmentation["max_size"] = args.max_points
+            schedule = augmentation.get("mask_schedule")
+            if schedule is not None:
+                if not isinstance(schedule, dict):
+                    parser.error("mask_schedule must be a JSON object")
+                schedule["total_steps"] = config["total_steps"]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path)
@@ -89,15 +154,7 @@ def main(argv=None):
         value = getattr(args, arg)
         if value is not None:
             config[key] = value
-    for key in ("dataroot", "version", "split", "max_samples"):
-        value = getattr(args, key)
-        if value is not None:
-            config["dataset"][key] = value
-    if args.max_points is not None:
-        config["dataset"]["augmentation"]["max_size"] = args.max_points
-    schedule = config["dataset"]["augmentation"].get("mask_schedule")
-    if schedule is not None:
-        schedule["total_steps"] = config["total_steps"]
+    _dataset_cli_overrides(config, args, parser)
     wandb_options = {
         key: getattr(args, "wandb_" + key)
         for key in ("mode", "project", "entity", "name")

@@ -1,6 +1,6 @@
 """Inspect generated SSL views and optional backbone features in a local browser.
 
-Run ``python visualize_views.py --help`` for the single-keyframe CLI, or call
+Run ``python visualize_views.py --help`` for the nuScenes/AV2 CLI, or call
 ``serve_views(views, original=item["point"])`` with an existing augmentation result.
 Generate with ``return_shared=True`` to include the exact sampled crop input.
 """
@@ -350,12 +350,20 @@ def serve_views(
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--dataset", choices=("nuscenes", "av2"), default="nuscenes",
+        help="source dataset (default: %(default)s)",
+    )
+    parser.add_argument(
         "--dataroot",
         type=Path,
         default=Path("/home/cristian/Datasets/nuScenes"),
-        help="nuScenes root (default: %(default)s)",
+        help="dataset root (nuScenes default: %(default)s)",
     )
-    parser.add_argument("--version", default="v1.0-mini")
+    parser.add_argument("--version", default="v1.0-mini", help="nuScenes metadata version")
+    parser.add_argument(
+        "--split", choices=("train", "val", "test"),
+        help="AV2 official split (default: train)",
+    )
     parser.add_argument(
         "--rgb", action="store_true",
         help="project camera RGB onto LiDAR points (automatic for seven-channel checkpoints)",
@@ -363,7 +371,7 @@ def main(argv=None) -> None:
     parser.add_argument("--rgb-cache-dir", type=Path, help="optional projected RGB cache")
     parser.add_argument(
         "--rgb-metadata-cache-dir", type=Path,
-        help="optional directory for the camera/ego-pose metadata index",
+        help="optional nuScenes camera/ego-pose metadata index directory",
     )
     for name, description in (
         ("rgb_drop_probability", "chance of erasing RGB for the entire shared cloud (default: 0)"),
@@ -373,7 +381,9 @@ def main(argv=None) -> None:
         parser.add_argument(f"--{name.replace('_', '-')}", type=float, help=description)
     sample = parser.add_mutually_exclusive_group()
     sample.add_argument("--sample-index", type=int, default=0)
-    sample.add_argument("--sample-token", help="select a sample by its nuScenes token")
+    sample.add_argument(
+        "--sample-token", help="nuScenes token or AV2 log_id/timestamp_ns",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--checkpoint", type=Path, help="Sonata-Lite SSL checkpoint for feature coloring"
@@ -393,6 +403,10 @@ def main(argv=None) -> None:
     parser.add_argument("--device", help="backbone device, e.g. cpu, cuda or cuda:1 (default: auto)")
     parser.add_argument(
         "--grid-size", type=float, default=0.10, help="voxel width in meters"
+    )
+    parser.add_argument(
+        "--max-points", type=int,
+        help="maximum voxelized points per global crop (default: augmentation default)",
     )
     for axis, probability, degrees in (
         ("yaw", 0.5, 180), ("roll", 0, 180 / 64), ("pitch", 0, 180 / 64)
@@ -441,6 +455,12 @@ def main(argv=None) -> None:
         parser.error("--seed must be in [0, 2**32)")
     if not 0 <= args.port <= 65535:
         parser.error("--port must be in [0, 65535]")
+    if args.max_points is not None and args.max_points < 1:
+        parser.error("--max-points must be positive")
+    if args.dataset == "nuscenes" and args.split is not None:
+        parser.error("--split is an AV2 option; use --version for nuScenes")
+    if args.dataset == "av2" and args.rgb_metadata_cache_dir is not None:
+        parser.error("--rgb-metadata-cache-dir is a nuScenes option; AV2 uses native Feather metadata")
     rgb_dropout_options = {
         name: getattr(args, name)
         for name in ("rgb_drop_probability", "rgb_point_drop_probability", "rgb_point_drop_ratio")
@@ -465,7 +485,7 @@ def main(argv=None) -> None:
 
     # Reading and augmentation remain the project's existing NumPy pipeline.
     from augmentation import NuScenesSSLViews, MaskSchedule
-    from datasets import NuScenesKeyframeReader
+    from datasets import AV2Reader, NuScenesKeyframeReader
 
     try:
         feature_options = {}
@@ -486,7 +506,11 @@ def main(argv=None) -> None:
             }
             if extractor.in_channels == 7:
                 use_rgb = True
-                rgb_options = extractor.rgb_options.copy()
+                # Projection timing and camera selection belong to the source
+                # dataset. A nuScenes checkpoint must not give AV2 its camera
+                # names, metadata index, cache or 100 ms exposure threshold.
+                if args.dataset == "nuscenes":
+                    rgb_options = extractor.rgb_options.copy()
                 print("Using seven input channels (XYZ, intensity, RGB).", flush=True)
 
         cache_overrides = {
@@ -508,10 +532,12 @@ def main(argv=None) -> None:
             for name in (f"{axis}_probability", f"{axis}_max_degrees")
             if getattr(args, name) is not None
         }
+        crop_options = {"max_size": args.max_points} if args.max_points is not None else {}
         if args.total_steps is not None:
             augment = NuScenesSSLViews(
                 grid_size=args.grid_size,
                 mask_schedule=MaskSchedule(args.total_steps),
+                **crop_options,
                 **rotation_options,
                 **rgb_dropout_options,
             )
@@ -520,14 +546,19 @@ def main(argv=None) -> None:
                 grid_size=args.grid_size,
                 mask_size=0.4 if args.mask_size is None else args.mask_size,
                 mask_ratio=0.3 if args.mask_ratio is None else args.mask_ratio,
+                **crop_options,
                 **rotation_options,
                 **rgb_dropout_options,
             )
-        print(f"Indexing {args.version} keyframes...", flush=True)
         reader_options = {"rgb": rgb_options} if use_rgb else {}
-        reader = NuScenesKeyframeReader(
-            args.dataroot, version=args.version, **reader_options
-        )
+        if args.dataset == "av2":
+            print(f"Indexing AV2 {args.split or 'train'} scans...", flush=True)
+            reader = AV2Reader(args.dataroot, split=args.split or "train", **reader_options)
+        else:
+            print(f"Indexing {args.version} keyframes...", flush=True)
+            reader = NuScenesKeyframeReader(
+                args.dataroot, version=args.version, **reader_options
+            )
         if args.sample_token is None:
             if not 0 <= args.sample_index < len(reader):
                 parser.error(f"--sample-index must be in [0, {len(reader) - 1}]")
@@ -535,16 +566,23 @@ def main(argv=None) -> None:
         else:
             token = args.sample_token
         if use_rgb:
-            rgb_logger = logging.getLogger("datasets.nuscenes_rgb")
-            if not rgb_logger.hasHandlers():
-                rgb_logger.addHandler(logging.StreamHandler())
-            rgb_logger.setLevel(logging.INFO)
-            print(
-                f"Reading LiDAR and projecting camera RGB for {token}...\n"
-                "First use of a metadata cache may take several minutes; "
-                "--rgb-metadata-cache-dir can reuse an existing index.",
-                flush=True,
-            )
+            if args.dataset == "av2":
+                print(
+                    f"Reading AV2 LiDAR and seven-ring-camera RGB for {token} "
+                    "(reusing validated color caches when available)...",
+                    flush=True,
+                )
+            else:
+                rgb_logger = logging.getLogger("datasets.nuscenes_rgb")
+                if not rgb_logger.hasHandlers():
+                    rgb_logger.addHandler(logging.StreamHandler())
+                rgb_logger.setLevel(logging.INFO)
+                print(
+                    f"Reading LiDAR and projecting camera RGB for {token}...\n"
+                    "First use of a metadata cache may take several minutes; "
+                    "--rgb-metadata-cache-dir can reuse an existing index.",
+                    flush=True,
+                )
         else:
             print(f"Reading LiDAR for {token}...", flush=True)
         random.seed(args.seed)
@@ -572,11 +610,20 @@ def main(argv=None) -> None:
             print("RGB dropout: " + json.dumps(views["meta"]["rgb_dropout"]), flush=True)
 
         def load_sweep_mode(count):
-            from visualization.sweeps import SweepReader
-
             print(f"Loading current + previous {count - 1} LiDAR sweeps...", flush=True)
             started = perf_counter()
-            combined = SweepReader(reader).read(token, sweeps=count)
+            if args.dataset == "av2":
+                # AV2 runs at 10 Hz. The small allowance includes the third
+                # preceding scan despite ordinary timestamp jitter around 0.3 s.
+                # Its native reader colors each source sweep before alignment.
+                combined = AV2Reader(
+                    args.dataroot, split=args.split or "train", sweeps=count,
+                    max_sweep_age_s=0.31, **reader_options,
+                ).read(token)
+            else:
+                from visualization.sweeps import SweepReader
+
+                combined = SweepReader(reader).read(token, sweeps=count)
             # Keep the original single-sweep result cached, and use the same
             # seed/settings for the aggregation comparison without changing the
             # process RNG state for other requests.

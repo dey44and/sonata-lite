@@ -115,6 +115,18 @@ test("returning to the current sweep ignores an aborted older four-sweep respons
   assert.match(h.elements.get("sweep-info").textContent, /^1 sweep/);
 });
 
+test("AV2 sweep metadata reports its native time span and reference ego frame", () => {
+  const h = harness();
+  h.context.ego = payload(4);
+  delete h.context.ego.meta.source_sweeps;
+  h.context.ego.meta.sweep_ages_s = [0, 0.1, 0.2, 0.30001];
+  h.context.ego.meta.coordinate_frame = "ego";
+  h.run("applyPayload(ego)");
+  assert.match(h.elements.get("sweep-info").textContent, /^4 sweeps.*300\.0 ms/);
+  assert.match(h.elements.get("sweep-info").textContent, /aligned to the current ego frame/);
+  assert.equal(h.elements.get("point-cloud").dataset.sweepsUsed, "4");
+});
+
 test("a failed four-sweep load retains previous data and allows retry", async () => {
   let attempt = 0;
   const h = harness(async () => ++attempt === 1

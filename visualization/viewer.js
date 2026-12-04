@@ -329,13 +329,18 @@ function updateSweepInfo(payload) {
   const used = Number(meta.sweeps_used ?? requested);
   const sources = Array.isArray(meta.source_sweeps) ? meta.source_sweeps : [];
   const times = sources.map((source) => Number(source.timestamp_us)).filter(Number.isFinite);
-  const span = times.length ? (Math.max(...times) - Math.min(...times)) / 1000 : 0;
+  const ages = Array.isArray(meta.sweep_ages_s)
+    ? meta.sweep_ages_s.map(Number).filter(Number.isFinite) : [];
+  const span = times.length > 1 ? (Math.max(...times) - Math.min(...times)) / 1000
+    : ages.length > 1 ? (Math.max(...ages) - Math.min(...ages)) * 1000 : 0;
   const count = used === 1 ? "1 sweep" : `${used} sweeps`;
-  const period = times.length > 1 ? ` · ${span.toFixed(1)} ms between sweep references` : "";
+  const period = times.length > 1 || ages.length > 1
+    ? ` · ${span.toFixed(1)} ms between sweep references` : "";
   const shortage = used < requested
     ? ` · requested ${requested}; ${meta.sweep_warning || meta.sweeps_note || "fewer previous sweeps are available in this scene"}`
     : "";
-  sweepInfo.textContent = `${count}${period} · aligned to the current LiDAR frame${shortage}.`;
+  const referenceFrame = meta.coordinate_frame === "ego" ? "current ego frame" : "current LiDAR frame";
+  sweepInfo.textContent = `${count}${period} · aligned to the ${referenceFrame}${shortage}.`;
   canvas.dataset.sweeps = String(activeSweeps);
   canvas.dataset.sweepsUsed = String(used);
 }

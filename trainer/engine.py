@@ -74,11 +74,9 @@ class SSLTrainer:
                 "enable dataset.rgb for seven-channel XYZ+intensity+RGB inputs"
             )
         self.dataset_size = len(self.dataset)
-        self.batches_per_epoch = StepBatchSampler(
-            self.dataset_size, config.get("batch_size", 2), self.total_steps,
-            seed=self.seed, drop_last=config.get("drop_last", False),
-            rank=self.rank, world_size=self.world_size,
-        ).batches_per_epoch
+        initial_sampler = self._make_batch_sampler(start_step=0)
+        self.batches_per_epoch = initial_sampler.batches_per_epoch
+        self._sampling_plan = copy.deepcopy(getattr(initial_sampler, "progress_config", None))
         self.local_batch_size = config.get("batch_size", 2) // self.world_size
         tokens = getattr(self.dataset, "sample_tokens", None)
         self._dataset_fingerprint = (
@@ -238,13 +236,18 @@ class SSLTrainer:
             raise RuntimeError("Distributed input shards ended at different global steps")
         return batch
 
+    def _make_batch_sampler(self, *, start_step):
+        options = dict(seed=self.seed, start_step=start_step,
+                       drop_last=self.config.get("drop_last", False),
+                       rank=self.rank, world_size=self.world_size)
+        factory = getattr(self.dataset, "make_batch_sampler", None)
+        if factory is not None:
+            return factory(self.config.get("batch_size", 2), self.total_steps, **options)
+        return StepBatchSampler(len(self.dataset), self.config.get("batch_size", 2),
+                                self.total_steps, **options)
+
     def make_loader(self):
-        sampler = StepBatchSampler(
-            len(self.dataset), self.config.get("batch_size", 2), self.total_steps,
-            seed=self.seed, start_step=self.global_step,
-            drop_last=self.config.get("drop_last", False),
-            rank=self.rank, world_size=self.world_size,
-        )
+        sampler = self._make_batch_sampler(start_step=self.global_step)
         workers = int(self.config.get("num_workers", 4))
         options = {}
         if workers:
@@ -277,7 +280,7 @@ class SSLTrainer:
     def data_progress(self):
         """Describe the next data batch, independently of AMP-skipped updates."""
         completed_epochs, batches_into_epoch = divmod(self.global_step, self.batches_per_epoch)
-        return {
+        progress = {
             "dataset_size": self.dataset_size,
             "dataset_fingerprint": self._dataset_fingerprint,
             "batch_size": self.config.get("batch_size", 2),
@@ -286,6 +289,9 @@ class SSLTrainer:
             "completed_epochs": completed_epochs,
             "batches_into_epoch": batches_into_epoch,
         }
+        if self._sampling_plan is not None:
+            progress["sampling_plan"] = copy.deepcopy(self._sampling_plan)
+        return progress
 
     def train_step(self, batch):
         step = int(batch["step"])
@@ -506,6 +512,8 @@ class SSLTrainer:
             for key in ("dataset_size", "dataset_fingerprint", "batch_size", "drop_last", "batches_per_epoch"):
                 if progress.get(key) != expected[key]:
                     raise ValueError(f"Resume data_progress differs for {key}")
+            if progress.get("sampling_plan") != expected.get("sampling_plan"):
+                raise ValueError("Resume data_progress differs for sampling_plan")
             epoch, within_epoch = divmod(state["global_step"], self.batches_per_epoch)
             if progress.get("completed_epochs") != epoch or progress.get("batches_into_epoch") != within_epoch:
                 raise ValueError("Checkpoint data_progress disagrees with global_step")

@@ -6,7 +6,7 @@ From the repository root, you can launch the visualization tool using:
 python visualize_views.py --sample-index 0 --seed 42
 ```
 
-The script reads one nuScenes `LIDAR_TOP` keyframe, runs the existing
+The script reads one nuScenes `LIDAR_TOP` keyframe by default, runs the existing
 `NuScenesSSLViews` pipeline, and opens `http://127.0.0.1:8765/`. Pass your dataset
 root with `--dataroot`. The default version is `v1.0-mini`. Keep the script
 running while using the viewer and stop it with Ctrl+C.
@@ -44,6 +44,47 @@ as fixed and does not recheck it while loading points. After intentionally
 replacing dataset metadata, stop/restart readers and refresh the metadata cache.
 `--mask-size` is a width in **meters**: `10` means 10 m patches, while the
 current training configuration schedules widths from 0.5 m to 2 m.
+
+## AV2 scene with cached camera RGB
+
+Use `--dataset av2 --split train` for native AV2 Sensor Feather scans. AV2 sample
+tokens have the form `log_id/timestamp_ns`; `--version` is a nuScenes option.
+AV2 uses its recorded acquisition offsets, native reference-ego coordinates and
+the seven ring cameras. Stereo cameras are excluded. The nuScenes-specific
+`--rgb-metadata-cache-dir` does not apply to AV2.
+
+This training sample has 97,891 raw points and 99.44% observed RGB. Its annotations
+within 60 m, restricted to objects with at least 10 LiDAR points, include 27 cars,
+11 pedestrians, one box truck, one bus and three large vehicles.
+
+```bash
+cd /home/andreii/work/sonata-lite
+.venv/bin/python visualize_views.py \
+  --dataset av2 --split train \
+  --dataroot /projects/nedevschi/andreii/av2/sensor \
+  --sample-token a88da814-ecc6-39c0-93ba-8a81f403a7e4/315970416260259000 \
+  --rgb --rgb-cache-dir /projects/nedevschi/andreii/sonata-lite/rgb_cache/av2_ring_v2 \
+  --grid-size 0.1 --max-points 16384 \
+  --mask-size 2.0 --mask-ratio 0.7 \
+  --white-background --no-browser
+```
+
+Open the printed URL (normally `http://127.0.0.1:8765/`); forward that port when
+running on the cluster. Select **Original keyframe (raw)** to see every native
+point, or **Shared keyframe** to inspect the voxelized input. **Camera RGB** is
+available without a backbone checkpoint. Add `--checkpoint` to enable feature
+PCA and similarity through the existing backbone loader.
+
+The **Sweeps** selector also works for AV2: current scan versus current plus up
+to three preceding scans, within 0.31 s of the reference. Each scan uses its own
+cached RGB before ego-pose alignment. This is a visualization comparison; the
+prepared mixed training configs currently use one AV2 scan. The command above
+sets the current crop cap and fixed masking values explicitly; other augmentation
+controls retain the viewer defaults unless supplied.
+
+`--max-points` limits each global crop after initial voxelization. Local views
+use their existing fractional budgets, and later voxelization can reduce the
+final counts. The raw and shared entries show their complete point populations.
 
 ## Compare one and four sweeps
 

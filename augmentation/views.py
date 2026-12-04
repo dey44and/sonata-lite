@@ -9,7 +9,7 @@ Adapted from:
 
 import copy
 from collections.abc import Mapping
-from numbers import Real
+from numbers import Integral, Real
 
 import numpy as np
 
@@ -67,11 +67,19 @@ class MultiViewGenerator:
         view_keys=(
             "coord", "origin_coord", "strength", "point_id",
             "color", "color_valid", "color_dropped", "point_timestamps_us",
+            "frame_id",
         ),
         *,
         min_points=1,
         view_transform=None,
+        local_frame_policy="all",
     ):
+        for name, value in (("max_size", max_size), ("min_points", min_points)):
+            if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+                raise ValueError(f"{name} must be a positive integer point count")
+        if local_frame_policy not in ("all", "reference", "random"):
+            raise ValueError("local_frame_policy must be all, reference or random")
+        self.local_frame_policy = local_frame_policy
         self.global_view_num = global_view_num
         self.local_view_num = local_view_num
         self.global_view_scale = global_view_scale
@@ -92,15 +100,24 @@ class MultiViewGenerator:
         if "coord" not in self.view_keys:
             raise ValueError("view_keys must include coord")
 
-    def get_view(self, point, center, scale):
+    def get_view(self, point, center, scale, *, frame_policy="all"):
         coord = point["coord"]
-        max_size = min(self.max_size, coord.shape[0])
+        eligible = np.arange(len(coord))
+        if frame_policy != "all":
+            frames = point.get("frame_id")
+            if frames is None or frames.shape != (len(coord),) or frames.dtype.kind not in "iu":
+                raise ValueError("single-frame local crops require point-aligned integer frame_id")
+            selected = 0 if frame_policy == "reference" else np.random.choice(np.unique(frames))
+            eligible = np.flatnonzero(frames == selected)
+            if not len(eligible):
+                raise ValueError("reference frame has no retained points for local crops")
+        max_size = min(self.max_size, len(eligible))
         size = int(np.random.uniform(*scale) * max_size)
         # I suppose the logic here is that we need the maximum between the minimum number of points and the size,
         # but at the same time the size should be smaller than the max_size.
         size = min(max_size, max(self.min_points, size))
         # Keep only the first size points which are closest to the center
-        index = np.argsort(np.sum(np.square(coord - center), axis=-1))[:size]
+        index = eligible[np.argsort(np.sum(np.square(coord[eligible] - center), axis=-1))[:size]]
         view = dict(index=index)
         for key in point.keys():
             if key in self.view_keys:
@@ -160,6 +177,7 @@ class MultiViewGenerator:
                 point=data_dict,
                 center=major_coord[np.random.choice(np.where(~cover_mask)[0])],
                 scale=self.local_view_scale,
+                frame_policy=self.local_frame_policy,
             )
             # Append the new local view to the list and update the cover mask by checking which elements from
             # major view were also selected for that local view
@@ -307,10 +325,13 @@ class NuScenesSSLViews:
         mask_schedule=None,
         mask_jitter=0.0,
         mask_jitter_clip=0.02,
+        local_frame_policy="all",
     ):
         if not isinstance(presample, bool):
             raise TypeError("presample must be a boolean")
-        self.presampler = GridSample(grid_size) if presample else None
+        self.presampler = GridSample(
+            grid_size, prefer_frame=0 if local_frame_policy == "reference" else None
+        ) if presample else None
         self.rgb_dropout = RGBDropout(
             probability=rgb_drop_probability,
             point_probability=rgb_point_drop_probability,
@@ -341,6 +362,7 @@ class NuScenesSSLViews:
             global_transform=global_transform,
             local_transform=local_transform,
             view_transform=view_transform,
+            local_frame_policy=local_frame_policy,
         )
         self.mask_generator = MaskedViewsGenerator(
             mask_size, mask_ratio, mask_schedule=mask_schedule,
@@ -400,6 +422,11 @@ class NuScenesSSLViews:
         result["masked_global_views"] = self.mask_generator(result["global_views"], step=step)
         # Copy the metadata from the input
         result["meta"] = copy.deepcopy(item["meta"])
+        if self.generator.local_frame_policy != "all":
+            result["meta"]["view_sampling"] = {
+                "local_frame_policy": self.generator.local_frame_policy,
+                "shared_voxel_representatives": "prefer_reference" if self.generator.local_frame_policy == "reference" and self.presampler is not None else "uniform",
+            }
         if dropout_stats is not None:
             result["meta"]["rgb_dropout"] = dropout_stats
         # We can also keep the input before augmentations

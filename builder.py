@@ -39,9 +39,11 @@ def build_transform(config):
 
 def build_dataset(config):
     from trainer.data import NuScenesSSLDataset
+    from trainer.mixed_data import AV2SSLDataset, MixedSSLDataset, OutdoorSSLDataset
 
-    if "NuScenesSSLDataset" not in DATASETS:
-        DATASETS.register_module(module=NuScenesSSLDataset)
+    for dataset_type in (NuScenesSSLDataset, OutdoorSSLDataset, AV2SSLDataset, MixedSSLDataset):
+        if dataset_type.__name__ not in DATASETS:
+            DATASETS.register_module(module=dataset_type)
     config = deepcopy(config)
     if isinstance(config.get("augmentation"), dict):
         config["augmentation"] = build_transform(config["augmentation"])
