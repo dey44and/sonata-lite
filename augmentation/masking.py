@@ -103,9 +103,11 @@ class MaskedViewsGenerator:
                 and value.shape[0] == point_count
             )
             view["index_valid_keys"] = list(dict.fromkeys(point_keys))
+            # We resample each augmented point into the corresponding voxel
             view = GridSample(grid_size=view["grid_size"])(view)
         view.pop("index", None)
         view.pop("index_valid_keys", None)
+        # We also include some metadata
         view["jitter_output_points"] = len(view["coord"])
         view["jitter_dropped_points"] = point_count - len(view["coord"])
         return view

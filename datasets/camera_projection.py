@@ -1,7 +1,4 @@
 # Adapted from the local motion-and-detection/visual_utils NumPy implementation.
-# Independent NumPy implementation; no external project is imported at runtime.
-# Timing conventions: NVIDIA NCore v19.8.0, commit dde366e7e8e9e7dbb9b1278488936005a7dee4e2.
-# NCore is Apache-2.0 licensed: https://github.com/NVIDIA/ncore/blob/dde366e7e8e9e7dbb9b1278488936005a7dee4e2/LICENSE
 """Color world-space LiDAR returns from timestamped, calibrated camera images.
 
 The camera contract is an undistorted, global-shutter pinhole camera with optical

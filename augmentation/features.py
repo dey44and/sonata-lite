@@ -1,7 +1,6 @@
 """Build point features with the normalization used by Sonata and Concerto.
 
-Coordinates stay in the augmented metric scene frame. The reader supplies
-``strength`` as intensity / 255; raw RGB is divided by 255 exactly once here.
+Coordinates stay in the augmented metric scene frame.
 Missing RGB is represented by black, rather than an additional input channel.
 """
 
@@ -34,6 +33,7 @@ def build_input_features(coord, strength, color=None):
     if np.any((strength < 0) | (strength > 1)):
         raise ValueError("strength must already be normalized to [0, 1]")
     fields = [coord, strength]
+    # Verify if the colors are stored as RGB values between 0 and 255, then divide their values by 255.
     if color is not None:
         color = _matrix(color, name="color", rows=count, width=3)
         if np.any((color < 0) | (color > 255)):
@@ -41,6 +41,7 @@ def build_input_features(coord, strength, color=None):
         fields.append(color.astype(np.float32) / np.float32(255))
     with np.errstate(over="ignore", invalid="ignore"):
         features = np.ascontiguousarray(np.concatenate(fields, axis=1), dtype=np.float32)
+    # Check for infinite values
     if not np.isfinite(features).all():
         raise ValueError("input features cannot be represented as finite float32")
     return features

@@ -64,8 +64,7 @@ enabled it includes the initial voxel coordinates and grid size.
    a boolean `mask`.
 8. When `mask_jitter > 0`, perturb **only masked coordinates**, then sample
    one random row per occupied voxel again. This removes collisions before
-   LitePT's sparse stem. Features and original-coordinate rows are selected
-   together with the mask; feature XYZ is not rebuilt after this extra jitter.
+   LitePT's sparse stem, but only the XYZ coordinates are refreshed.
 
 Centers for the second global and local crops lie in the principal global crop.
 Crop membership is selected from the shared full cloud by nearest-point sorting. Thus,
@@ -73,8 +72,8 @@ the resulting crops are not necessarily subsets of the principal crop. Local
 centers favor principal-crop points not covered by previous local crops.
 
 `origin_coord` remains in the unaugmented sensor frame, then both sampling passes
-and cropping select its corresponding rows. `strength` is already `intensity/255`
-from the dataset reader. The shared pass reduces density imbalance but does not guarantee balanced distance bands or semantic coverage.
+and cropping select its corresponding rows. The shared pass reduces density imbalance 
+but **does not guarantee** balanced distance bands or semantic coverage.
 
 ### Per-view fields
 
@@ -107,7 +106,7 @@ With extra jitter enabled, `jitter_source_index` maps retained rows to their
 teacher global's rows. Scalar `jitter_input_points`, `jitter_masked_points`,
 `jitter_output_points` and `jitter_dropped_points` describe selection before
 and after collisions. `mask_jitter` and `mask_jitter_clip` record the effective
-sigma and upper cap. These diagnostics are omitted from packed GPU inputs.
+sigma and upper cap. (This information is not considered in the original implementation)
 
 ### Configurable rotations and RGB
 
@@ -116,8 +115,7 @@ sigma and upper cap. These diagnostics are omitted from packed GPU inputs.
 angle is drawn uniformly from the symmetric range. Rotations use the LiDAR
 origin and run yaw → roll → pitch. The defaults preserve yaw probability 0.5
 and bound 180 degrees, with roll/pitch probabilities zero and bounds 2.8125
-degrees. Disabled axes do not consume random draws, preserving legacy results.
-Custom global/local transform lists continue to replace the default recipe.
+degrees.
 
 The separate RGB experiment config uses probabilities 0.8 for all three axes,
 yaw bound 180 degrees and roll/pitch bounds 2.8125 degrees. Raw RGB, validity
@@ -132,18 +130,12 @@ for NCore timing, camera geometry, missing colors and cache preparation.
 independently, `rgb_point_drop_probability=0.5` with
 `rgb_point_drop_ratio=0.1` enables a 50% chance of zeroing RGB at exactly
 `floor(0.1 * N)` randomly selected shared-cloud rows. Both RGB probabilities
-default to zero; the RGB experiment config explicitly enables them. All three
-parameters are finite fractions in [0,1]. Enabled dropout requires color input.
+default to zero, therefore the RGB experiment config explicitly enables them. All three
+parameters are finite fractions in [0,1]. **Enabled dropout requires color input**.
 
 The two draw decisions happen once after shared voxelization and before
 global/local crops. A source point therefore keeps the same zeroed color in
-every teacher/student crop containing it. Selections include camera-unobserved
-points; `color_valid` keeps its original meaning. The additional `color_dropped`
-mask follows cropping, voxel sampling and masked-coordinate jitter, and its
-normalized RGB feature channels are zero. XYZ/intensity and point rows are
-preserved by dropout. Raw inputs and projection caches are not modified.
-
-`RGBDropout` in `color_dropout.py` provides the reusable operation.
+every teacher/student crop containing it. `RGBDropout` in `color_dropout.py` provides the reusable operation.
 `return_shared=True` additionally captures `shared_input_before_rgb_dropout`
 when dropout is enabled, paired with the existing `shared_input` after dropout.
 `meta.rgb_dropout` records the parent-cloud draw outcomes and counts. Viewer
@@ -151,7 +143,7 @@ instructions and forced demonstrations are in [the RGB guide](../datasets/README
 
 ### Jitter settings
 
-The active [MIG config](../configs/nuscenes_ssl_litept_s_mig71.json) uses:
+The configured models use:
 
 ```python
 augment = NuScenesSSLViews(
@@ -163,9 +155,9 @@ augment = NuScenesSSLViews(
 
 This is five times Sonata's noise and clip distances, preserving their ratios
 to the voxel width (0.10 m here versus 0.02 m in the released recipe). It is an
-experimental nuScenes choice. It does not preserve noise relative to the
+experimental choice. It does not preserve noise relative to the
 unchanged 0.10→0.40 m masking patches, and stronger jitter is not established
-as a quality improvement.
+as a quality improvement yet.
 
 Ordinary jitter is symmetrically clipped to `[-jitter_clip, jitter_clip]`.
 Extra masked jitter uses Sonata's **upper-only** clipping: `min(noise,
@@ -239,12 +231,6 @@ the requested patch ratio.
 The current wrapper selects across the two globals of **one keyframe**.
 Official Sonata selects after packing the globals of a training batch. The
 algorithm is the same in our case.
-
-The caller supplies the intended training step, so every item in one batch
-uses the same step. `trainer.data.StepBatchSampler` attaches that step to
-queued sample requests, including when workers prefetch or training resumes.
-`NuScenesSSLDataset` generates the views and `collate_ssl_views` packs them as
-Torch tensors before GPU transfer. See the root README's SSL training section.
 
 Our `litept_v1.py` now uses:
 

@@ -402,6 +402,7 @@ class NuScenesSSLViews:
         result["meta"] = copy.deepcopy(item["meta"])
         if dropout_stats is not None:
             result["meta"]["rgb_dropout"] = dropout_stats
+        # We can also keep the input before augmentations
         if return_shared:
             result["shared_input"] = shared_input
             if before_rgb_dropout is not None:
