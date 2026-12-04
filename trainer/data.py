@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Mapping, Sequence
+from numbers import Integral
 
 import numpy as np
 import torch
@@ -138,6 +139,12 @@ class StepBatchSampler(Sampler):
     Resume with ``start_step``: epoch permutations are recreated directly from
     ``seed, epoch`` without iterating through earlier training steps. A final
     short batch is kept unless ``drop_last=True``.
+
+    ``batch_size`` is the global number of scans, independently of
+    ``world_size``. Each rank receives one contiguous, disjoint slice of the
+    same planned global batch, then collates its variable-length views locally.
+    No scans are padded or repeated to equalize ranks. Both the global batch
+    and any retained short final batch must divide evenly across ranks.
     """
 
     def __init__(
@@ -149,6 +156,8 @@ class StepBatchSampler(Sampler):
         seed=42,
         start_step=0,
         drop_last=False,
+        rank=0,
+        world_size=1,
     ):
         if dataset_size <= 0 or batch_size <= 0:
             raise ValueError("dataset_size and batch_size must be positive")
@@ -160,6 +169,22 @@ class StepBatchSampler(Sampler):
         self.seed = int(seed)
         self.start_step = int(start_step)
         self.drop_last = bool(drop_last)
+        if (isinstance(world_size, bool) or not isinstance(world_size, Integral)
+                or world_size < 1):
+            raise ValueError("world_size must be a positive integer")
+        if (isinstance(rank, bool) or not isinstance(rank, Integral)
+                or not 0 <= rank < world_size):
+            raise ValueError("rank must be an integer in [0, world_size)")
+        self.rank, self.world_size = int(rank), int(world_size)
+        if self.batch_size % self.world_size:
+            raise ValueError("global batch_size must be divisible by world_size")
+        self.local_batch_size = self.batch_size // self.world_size
+        remainder = self.dataset_size % self.batch_size
+        if not self.drop_last and remainder % self.world_size:
+            raise ValueError(
+                "the final global batch must be divisible by world_size; "
+                "use drop_last=True or a compatible dataset/global batch size"
+            )
         self.batches_per_epoch = (
             self.dataset_size // self.batch_size
             if self.drop_last
@@ -181,7 +206,11 @@ class StepBatchSampler(Sampler):
                 ).permutation(self.dataset_size)
                 cached_epoch = epoch
             start = batch_index * self.batch_size
-            yield [(int(index), step) for index in order[start : start + self.batch_size]]
+            global_batch = order[start : start + self.batch_size]
+            local_count = len(global_batch) // self.world_size
+            local_start = self.rank * local_count
+            yield [(int(index), step)
+                   for index in global_batch[local_start : local_start + local_count]]
 
 
 def seed_worker(worker_id):

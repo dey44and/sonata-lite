@@ -1,4 +1,4 @@
-"""Single-GPU Sonata-style pretraining, with resumable planned data steps.
+"""Single-GPU and DDP Sonata pretraining with resumable global data steps.
 
 Reference orchestration: Pointcept Sonata v1m1 (commit 96e109d).
 The optimizer, checkpoint format, and LitePT BN-buffer EMA are project adapters.
@@ -18,6 +18,8 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
 from builder import build_dataset, build_model
@@ -54,10 +56,14 @@ class SSLTrainer:
         self.seed = int(config.get("seed", 42))
         seed_everything(self.seed)
         self.device = torch.device(config.get("device", "cuda"))
+        self.world_size = dist.get_world_size() if dist.is_initialized() else 1
+        self.rank = dist.get_rank() if dist.is_initialized() else 0
+        self.is_distributed = self.world_size > 1
+        self.is_primary = self.rank == 0
         if self.device.type == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA is required for LitePT's sparse convolutions")
-        if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
-            raise RuntimeError("SSLTrainer currently supports one process/GPU; DDP is not wired yet")
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
         self.model = (build_model(config["model"]) if model is None else model).to(self.device)
         self.dataset = build_dataset(config["dataset"]) if dataset is None else dataset
         feature_dim = getattr(self.dataset, "feature_dim", None)
@@ -71,7 +77,9 @@ class SSLTrainer:
         self.batches_per_epoch = StepBatchSampler(
             self.dataset_size, config.get("batch_size", 2), self.total_steps,
             seed=self.seed, drop_last=config.get("drop_last", False),
+            rank=self.rank, world_size=self.world_size,
         ).batches_per_epoch
+        self.local_batch_size = config.get("batch_size", 2) // self.world_size
         tokens = getattr(self.dataset, "sample_tokens", None)
         self._dataset_fingerprint = (
             hashlib.sha256(json.dumps(list(tokens), separators=(",", ":")).encode()).hexdigest()
@@ -146,19 +154,106 @@ class SSLTrainer:
         self.lr_scheduler_steps = 0
         self.wandb_run_id = None
         self.output_dir = Path(config.get("output_dir", "runs/nuscenes_ssl_litept_s"))
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self._primary_call(lambda: self.output_dir.mkdir(parents=True, exist_ok=True))
+        self.distributed_model = self.model
+        if self.is_distributed:
+            # Check ordered data/config agreement before starting the collective
+            # forward path. Rank-local device indices are the only difference.
+            signature = dict(self.config, device=self.device.type,
+                             data_progress=self.data_progress())
+            signatures = [None] * self.world_size
+            dist.all_gather_object(signatures, signature)
+            if any(value != signatures[0] for value in signatures[1:]):
+                raise ValueError("Distributed ranks disagree on configuration or dataset order")
+            if any(isinstance(module, torch.nn.modules.batchnorm._BatchNorm)
+                   for module in self.model.modules()):
+                raise ValueError("Distributed SSL requires the LayerNorm backbone; BatchNorm needs an explicit synchronization policy")
+            self.distributed_model = DistributedDataParallel(
+                self.model,
+                device_ids=[self.device.index] if self.device.type == "cuda" else None,
+                broadcast_buffers=False,
+                find_unused_parameters=True,
+            )
+            # Identical initial parameters, independent dropout streams. Loading
+            # a checkpoint later restores the saved stream for this rank.
+            seed_everything(self.seed + self.rank)
+
+    def _primary_call(self, action):
+        """One writer; propagate I/O/logging failures to every waiting rank."""
+        if not self.is_distributed:
+            return action()
+        outcome = [None]
+        if self.is_primary:
+            try:
+                outcome[0] = (True, action())
+            except Exception as error:
+                outcome[0] = (False, f"{type(error).__name__}: {error}")
+        dist.broadcast_object_list(outcome, src=0)
+        succeeded, value = outcome[0]
+        if not succeeded:
+            raise RuntimeError(f"Rank-zero operation failed: {value}")
+        return value
+
+    def _all_true(self, condition):
+        if not self.is_distributed:
+            return bool(condition)
+        flag = torch.tensor(int(bool(condition)), device=self.device, dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        return bool(flag.item())
+
+    def _reduce_metrics(self, metrics):
+        if not self.is_distributed:
+            return metrics
+        keys = sorted(metrics)
+        values = torch.tensor([metrics[key] for key in keys], device=self.device,
+                              dtype=torch.float64)
+        dist.all_reduce(values)
+        # Losses are already scaled by global valid views inside the model;
+        # averaging the rank scalars gives the global view mean. Counts sum.
+        return {key: float(value) if key.endswith(("_matched", "_matched_views"))
+                else float(value) / self.world_size for key, value in zip(keys, values)}
+
+    def _next_batch(self, iterator):
+        """Make a failed/missing shard fail coherently before model collectives."""
+        if not self.is_distributed:
+            return next(iterator)
+        error, ended, batch = None, False, None
+        try:
+            batch = next(iterator)
+        except StopIteration:
+            ended = True
+        except Exception as exception:
+            error = f"rank {self.rank}: {type(exception).__name__}: {exception}"
+        status = torch.tensor([int(error is not None), int(ended)], device=self.device)
+        dist.all_reduce(status)
+        errors, exhausted = status.tolist()
+        if errors:
+            messages = [None] * self.world_size
+            dist.all_gather_object(messages, error)
+            raise RuntimeError("Distributed input failure: " + "; ".join(
+                message for message in messages if message))
+        if exhausted == self.world_size:
+            raise StopIteration
+        if exhausted:
+            raise RuntimeError("Distributed input shards ended at different global steps")
+        return batch
 
     def make_loader(self):
         sampler = StepBatchSampler(
             len(self.dataset), self.config.get("batch_size", 2), self.total_steps,
             seed=self.seed, start_step=self.global_step,
             drop_last=self.config.get("drop_last", False),
+            rank=self.rank, world_size=self.world_size,
         )
         workers = int(self.config.get("num_workers", 4))
         options = {}
         if workers:
             options["prefetch_factor"] = self.config.get("prefetch_factor", 2)
             options["persistent_workers"] = True
+            if self.is_distributed:
+                # Forking a process after NCCL/Gloo started its threads can
+                # deadlock. RGB readers reopen their SQLite handles on spawn.
+                options["multiprocessing_context"] = "spawn"
         # Loader seed draws must not advance the model's dropout RNG on resume.
         generator = torch.Generator().manual_seed(self.seed)
         return DataLoader(
@@ -176,6 +271,8 @@ class SSLTrainer:
     def _check_stop_file(self, stop_file):
         if stop_file is not None and Path(stop_file).exists():
             self.request_stop(f"stop file: {stop_file}")
+        if not self._all_true(not self._stop_requested):
+            self.request_stop("stop requested by a distributed rank")
 
     def data_progress(self):
         """Describe the next data batch, independently of AMP-skipped updates."""
@@ -217,26 +314,42 @@ class SSLTrainer:
             dtype=torch.float16 if self.amp == "float16" else torch.bfloat16,
         )
         with context:
-            result = self.model(batch, teacher_temp=temperature)
+            result = self.distributed_model(batch, teacher_temp=temperature)
             loss = result["loss"]
-        if not torch.isfinite(loss):
+        if not self._all_true(torch.isfinite(loss).item()):
             raise FloatingPointError(f"Non-finite SSL loss at step {step}")
         match_counts = [v for key, v in result.items() if key.endswith("_matched")]
         has_matches = not match_counts or sum(int(v) for v in match_counts) > 0
+        if self.is_distributed:
+            flag = torch.tensor(int(has_matches), device=self.device, dtype=torch.int32)
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+            has_matches = bool(flag.item())
         stepped = False
-        if has_matches:
+        # Every DDP forward must finish its reducer, even for an all-empty
+        # global batch. The loss primitives keep a differentiable zero path.
+        if has_matches or self.is_distributed:
             self.scaler.scale(loss).backward()
+        if has_matches:
             self.scaler.unscale_(self.optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 self.model.student.parameters(), self.config.get("gradient_clip", 3.0)
             )
             old_scale = self.scaler.get_scale()
             if self.scaler.is_enabled():
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
-                stepped = self.scaler.get_scale() >= old_scale
+                if self.is_distributed and not self._all_true(torch.isfinite(grad_norm).item()):
+                    # Public scaler APIs avoid a local optimizer update when
+                    # another rank detected overflow. Reset growth just as the
+                    # native found-inf path does, and clear per-step state.
+                    self.scaler.update(new_scale=old_scale * self.scaler.get_backoff_factor())
+                    scaler_state = self.scaler.state_dict()
+                    scaler_state["_growth_tracker"] = 0
+                    self.scaler.load_state_dict(scaler_state)
+                else:
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                    stepped = self.scaler.get_scale() >= old_scale
             else:
-                if not torch.isfinite(grad_norm):
+                if not self._all_true(torch.isfinite(grad_norm).item()):
                     raise FloatingPointError(f"Non-finite gradient at step {step}")
                 self.optimizer.step()
                 stepped = True
@@ -251,6 +364,7 @@ class SSLTrainer:
             self.lr_scheduler_steps += 1
         metrics = {key: float(value.detach()) if isinstance(value, torch.Tensor)
                    else float(value) for key, value in result.items()}
+        metrics = self._reduce_metrics(metrics)
         metrics.update(step=step, lr=lr, teacher_temp=temperature, ema_momentum=momentum,
                        lr_min=min(learning_rates), lr_max=max(learning_rates),
                        weight_decay=weight_decay, adam_beta1=beta1,
@@ -261,8 +375,17 @@ class SSLTrainer:
 
     def save_checkpoint(self, path=None):
         path = Path(path) if path is not None else self.output_dir / "last.pt"
+        rng = self._rng_state()
+        distributed_state = None
+        if self.is_distributed:
+            rank_states = [None] * self.world_size
+            dist.all_gather_object(rank_states, rng)
+            distributed_state = {"world_size": self.world_size,
+                                 "backend": dist.get_backend(),
+                                 "local_batch_size": self.local_batch_size,
+                                 "rng_by_rank": rank_states}
         state = {
-            "format_version": 3, "config": self.config,
+            "format_version": 4 if self.is_distributed else 3, "config": self.config,
             "global_step": self.global_step, "optimizer_steps": self.optimizer_steps,
             "lr_scheduler_steps": self.lr_scheduler_steps,
             "data_progress": self.data_progress(),
@@ -271,10 +394,25 @@ class SSLTrainer:
             "model": self.model.state_dict(), "optimizer": self.optimizer.state_dict(),
             "scaler": self.scaler.state_dict(),
             "lr_scheduler": self.lr_scheduler.state_dict() if self.lr_scheduler is not None else None,
-            "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
-                    "torch": torch.get_rng_state(),
-                    "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None},
+            "rng": rng,
         }
+        if distributed_state is not None:
+            state["distributed"] = distributed_state
+        # All ranks participate in RNG collection; only rank zero serializes.
+        return self._primary_call(lambda: self._write_checkpoint(path, state))
+
+    def _rng_state(self):
+        rng = {"python": random.getstate(), "numpy": np.random.get_state(),
+               "torch": torch.get_rng_state(), "cuda": None}
+        if self.is_distributed and self.device.type == "cuda":
+            # Do not initialize CUDA contexts on other ranks' visible devices.
+            rng["cuda"] = [torch.cuda.get_rng_state(self.device)]
+            rng["cuda_current_device_only"] = True
+        elif torch.cuda.is_available():
+            rng["cuda"] = torch.cuda.get_rng_state_all()
+        return rng
+
+    def _write_checkpoint(self, path, state):
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
         temporary = Path(name)
@@ -289,6 +427,9 @@ class SSLTrainer:
         return path
 
     def _archive_epoch_checkpoint(self, latest):
+        return self._primary_call(lambda: self._write_epoch_checkpoint(latest))
+
+    def _write_epoch_checkpoint(self, latest):
         """Retain a complete epoch snapshot without serializing the state twice.
 
         Subsequent atomic replacements of last.pt leave this inode untouched.
@@ -316,7 +457,37 @@ class SSLTrainer:
         return path
 
     def load_checkpoint(self, path):
-        state = torch.load(path, map_location="cpu", weights_only=False)
+        if self.is_distributed:
+            state, digest, error = None, None, None
+            try:
+                # Hash and deserialize the same open inode. Atomic last.pt
+                # replacement during startup cannot silently mix checkpoints.
+                with Path(path).open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    stream.seek(0)
+                    state = torch.load(stream, map_location="cpu", weights_only=False)
+            except Exception as exception:
+                error = f"rank {self.rank}: {type(exception).__name__}: {exception}"
+            reports = [None] * self.world_size
+            dist.all_gather_object(reports, (error, digest))
+            failures = [report[0] for report in reports if report[0]]
+            if failures:
+                raise RuntimeError("Distributed checkpoint read failed: " + "; ".join(failures))
+            if len({report[1] for report in reports}) != 1:
+                raise ValueError("Distributed ranks read different checkpoint contents")
+        else:
+            state = torch.load(path, map_location="cpu", weights_only=False)
+        topology = state.get("distributed") or {}
+        saved_world_size = topology.get("world_size", 1)
+        rank_states = topology.get("rng_by_rank")
+        if state.get("format_version", 1) >= 4 and (
+                not isinstance(rank_states, list) or len(rank_states) != saved_world_size):
+            raise ValueError("Distributed checkpoint is missing per-rank RNG states")
+        if saved_world_size != self.world_size:
+            if not (self.config.get("distributed") or {}).get("allow_world_size_change", False):
+                raise ValueError("Resume world_size differs; explicitly enable distributed.allow_world_size_change to change topology with the same global batch")
+            if self.is_primary:
+                warnings.warn("Changing resume world size preserves the global batch and schedules, but changes rank RNG streams and floating-point reduction order", RuntimeWarning)
         # Schedule horizons and sampling must remain stable on resume.
         for key in ("total_steps", "seed", "batch_size", "model", "dataset",
                     "lr_schedule", "teacher_temperature", "teacher_momentum", "optimizer",
@@ -368,15 +539,22 @@ class SSLTrainer:
         self.global_step = state["global_step"]
         self.optimizer_steps = state["optimizer_steps"]
         self.wandb_run_id = (state.get("wandb") or {}).get("run_id")
-        rng = state["rng"]
-        random.setstate(rng["python"])
-        np.random.set_state(rng["numpy"])
-        torch.set_rng_state(rng["torch"])
-        if rng["cuda"] is not None and torch.cuda.is_available():
-            torch.cuda.set_rng_state_all(rng["cuda"])
+        if self.rank >= saved_world_size:
+            seed_everything(self.seed + self.rank)
+        else:
+            rng = rank_states[self.rank] if rank_states is not None else state["rng"]
+            random.setstate(rng["python"])
+            np.random.set_state(rng["numpy"])
+            torch.set_rng_state(rng["torch"])
+            if rng["cuda"] is not None and torch.cuda.is_available():
+                if rng.get("cuda_current_device_only") or len(rng["cuda"]) != torch.cuda.device_count():
+                    torch.cuda.set_rng_state(rng["cuda"][0], device=self.device)
+                else:
+                    torch.cuda.set_rng_state_all(rng["cuda"])
 
     def run(self, *, stop_after=None, stop_file=None):
-        (self.output_dir / "config.json").write_text(json.dumps(self.config, indent=2) + "\n")
+        self._primary_call(lambda: (self.output_dir / "config.json").write_text(
+            json.dumps(self.config, indent=2) + "\n"))
         stop = self.total_steps if stop_after is None else min(
             self.total_steps, self.global_step + stop_after
         )
@@ -387,11 +565,14 @@ class SSLTrainer:
         save_every = int(self.config.get("save_every", 1000))
         if save_every < 1:
             raise ValueError("save_every must be positive")
-        logger = WandbLogger(self.config, self.output_dir, run_id=self.wandb_run_id)
+        logger = WandbLogger(self.config, self.output_dir, run_id=self.wandb_run_id) if self.is_primary else None
         succeeded = False
         try:
-            logger.start()
-            self.wandb_run_id = logger.run_id
+            def start_logger():
+                logger.start()
+                return logger.run_id
+
+            self.wandb_run_id = self._primary_call(start_logger)
             self._check_stop_file(stop_file)
             iterator = iter(self.make_loader()) if not self._stop_requested else iter(())
             last_saved_step = None
@@ -400,7 +581,7 @@ class SSLTrainer:
                 if self._stop_requested:
                     break
                 try:
-                    batch = next(iterator)
+                    batch = self._next_batch(iterator)
                 except StopIteration:
                     break
                 # A warning can arrive while waiting on the input workers.
@@ -409,12 +590,16 @@ class SSLTrainer:
                     break
                 metrics = self.train_step(batch)
                 self._check_stop_file(stop_file)
-                with (self.output_dir / "metrics.jsonl").open("a") as stream:
-                    stream.write(json.dumps(metrics) + "\n")
                 final = self.global_step >= stop or self._stop_requested
-                if metrics["step"] % log_every == 0 or final:
-                    print(json.dumps(metrics), flush=True)
-                logger.log(metrics, final=final)
+
+                def log_metrics():
+                    with (self.output_dir / "metrics.jsonl").open("a") as stream:
+                        stream.write(json.dumps(metrics) + "\n")
+                    if metrics["step"] % log_every == 0 or final:
+                        print(json.dumps(metrics), flush=True)
+                    logger.log(metrics, final=final)
+
+                self._primary_call(log_metrics)
                 history.append(metrics)
                 epoch_boundary = self.global_step % self.batches_per_epoch == 0
                 if self.global_step % save_every == 0 or (self.save_every_epoch and epoch_boundary):
@@ -426,11 +611,12 @@ class SSLTrainer:
                     break
             if last_saved_step != self.global_step:
                 self.save_checkpoint()
-            if self._stop_requested:
+            if self._stop_requested and self.is_primary:
                 print(json.dumps({"event": "checkpoint_stop", "reason": self._stop_reason,
                                   "global_step": self.global_step,
                                   "checkpoint": str(self.output_dir / "last.pt")}), flush=True)
             succeeded = True
             return history
         finally:
-            logger.finish(exit_code=0 if succeeded else 1)
+            if logger is not None:
+                logger.finish(exit_code=0 if succeeded else 1)

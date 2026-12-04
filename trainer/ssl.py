@@ -2,8 +2,8 @@
 
 Adapted from the official Sonata model at Pointcept commit
 96e109d103418a5daaa375c50e1665b9f04f4a4b. Our CPU augmentation pipeline
-already produces masked global views. Teacher BatchNorm uses EMA running
-statistics in evaluation mode, an explicit adaptation for LitePT's BN layers.
+already produces masked global views. The current LitePT uses LayerNorm.
+The generic EMA implementation also handles buffers in other backbones.
 """
 
 from collections.abc import Mapping
@@ -128,9 +128,8 @@ class SSLModel(nn.Module):
 
     def train(self, mode=True):
         super().train(mode)
-        # Unlike PTv3's LayerNorm-only backbone, LitePT has BatchNorm. Running
-        # it in eval mode removes teacher dropout and independent BN updates;
-        # update_teacher below transfers the student's running statistics.
+        # Remove teacher dropout. For optional single-GPU backbones containing
+        # BatchNorm, update_teacher also transfers student running statistics.
         self.teacher.eval()
         return self
 

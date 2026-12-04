@@ -63,6 +63,12 @@ def main(argv=None):
     parser.add_argument("--wandb-project")
     parser.add_argument("--wandb-entity")
     parser.add_argument("--wandb-name")
+    parser.add_argument("--distributed-backend", choices=("auto", "nccl", "gloo"),
+                        help="CUDA transport: NCCL for full GPUs, Gloo for MIG; CPU uses Gloo")
+    parser.add_argument("--distributed-timeout", type=float,
+                        help="Process-group timeout in seconds (default: 900)")
+    parser.add_argument("--allow-world-size-change", action="store_true",
+                        help="Explicitly allow resume on a different GPU count, keeping the global batch and schedules")
     args = parser.parse_args(argv)
     # Keep --help available without importing the CUDA model dependencies.
     import torch
@@ -70,6 +76,10 @@ def main(argv=None):
 
     if args.resume and args.config is None:
         config = torch.load(args.resume, map_location="cpu", weights_only=False)["config"]
+        # A previous topology migration is provenance, not permission for the
+        # next allocation to migrate again without an explicit request.
+        if config.get("distributed"):
+            config["distributed"].pop("allow_world_size_change", None)
     else:
         path = args.config or Path(__file__).parent / "configs/nuscenes_ssl_litept_s.json"
         config = json.loads(path.read_text())
@@ -100,14 +110,26 @@ def main(argv=None):
             logging["mode"] = "online"
         logging["enabled"] = logging.get("mode", "online") != "disabled"
         config["wandb"] = logging
-    trainer = build_trainer({"type": "SSLTrainer", "config": config})
-    if args.resume:
-        trainer.load_checkpoint(args.resume)
+    distributed = dict(config.get("distributed") or {})
+    if args.distributed_backend is not None:
+        distributed["backend"] = args.distributed_backend
+    if args.distributed_timeout is not None:
+        distributed["timeout_seconds"] = args.distributed_timeout
+    if args.allow_world_size_change:
+        distributed["allow_world_size_change"] = True
+    if distributed:
+        config["distributed"] = distributed
     run_options = {"stop_after": args.stop_after}
     if args.stop_file is not None:
         run_options["stop_file"] = args.stop_file
-    with training_stop_signals(trainer):
-        trainer.run(**run_options)
+    from trainer.distributed import distributed_training
+
+    with distributed_training(config) as runtime_config:
+        trainer = build_trainer({"type": "SSLTrainer", "config": runtime_config})
+        if args.resume:
+            trainer.load_checkpoint(args.resume)
+        with training_stop_signals(trainer):
+            trainer.run(**run_options)
 
 
 if __name__ == "__main__":

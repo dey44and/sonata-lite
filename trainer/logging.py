@@ -21,7 +21,11 @@ def _preserve_training_rng():
     python_state = random.getstate()
     numpy_state = np.random.get_state()
     torch_state = torch.get_rng_state()
-    cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else None
+    per_device = (torch.distributed.is_initialized()
+                  and torch.distributed.get_world_size() > 1)
+    cuda_state = None
+    if torch.cuda.is_initialized():
+        cuda_state = torch.cuda.get_rng_state() if per_device else torch.cuda.get_rng_state_all()
     try:
         yield
     finally:
@@ -29,7 +33,10 @@ def _preserve_training_rng():
         np.random.set_state(numpy_state)
         torch.set_rng_state(torch_state)
         if cuda_state is not None:
-            torch.cuda.set_rng_state_all(cuda_state)
+            if per_device:
+                torch.cuda.set_rng_state(cuda_state)
+            else:
+                torch.cuda.set_rng_state_all(cuda_state)
 
 
 class WandbLogger:
