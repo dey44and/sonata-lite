@@ -3,6 +3,24 @@ Some experiments using Sonata from CVPR 2025, LitePT architecture and nuScenes d
 
 For installation, dataset configuration, H200 cluster jobs and optional Weights
 & Biases logging, see [README_CLUSTER.md](README_CLUSTER.md).
+The configured UTCN MIG 71GB launch and batch/LR/step preparation are documented
+in [CLUSTER_MIG71.md](CLUSTER_MIG71.md).
+The optional seven-channel XYZ + intensity + camera RGB pipeline, acquisition
+timing, normalization, caching and configurable pitch/roll are documented in
+[datasets/README_RGB.md](datasets/README_RGB.md). Its separate experiment config
+is [nuscenes_ssl_litept_s_rgb_mig71.json](configs/nuscenes_ssl_litept_s_rgb_mig71.json).
+The dedicated RGB launcher and its capacity check are described in
+[RGB_MIG71.md](RGB_MIG71.md), with a [Concerto/Utonia recipe comparison](reports/rgb-concerto-utonia-hyperparameters.md).
+The four downstream evaluations for the original-LR RGB model at epoch 42 are
+prepared in [experiments/job2245_rgb_epoch42_evaluation](experiments/job2245_rgb_epoch42_evaluation/README.md).
+The matching lower-LR RGB epoch-42 evaluations are prepared in
+[experiments/job2281_rgb_low_lr_epoch42_evaluation](experiments/job2281_rgb_low_lr_epoch42_evaluation/README.md).
+The initial four-channel SSL experiment and its recovery (jobs 1785 and 2067)
+have a [consolidated record](/projects/nedevschi/andreii/sonata-lite/runs/ssl1785-2067-consolidated/PUBLICATION.md)
+and [one canonical W&B analysis run](https://forge.coreweave.com/wandb/iojaandrei11-chutzpah/sonata-lite/runs/3f01a2e47e55409f).
+The discussion of four-full-H200 distributed training, batch/LR implications
+and the current implementation gaps is saved in
+[README_DISTRIBUTED_TRAINING.md](README_DISTRIBUTED_TRAINING.md).
 
 ## Single-keyframe nuScenes reader
 
@@ -27,8 +45,8 @@ print(meta)
 Each item contains one `LIDAR_TOP` **keyframe**, selected through the sensor,
 calibration, and sample-data metadata. Past sweeps are not aggregated. Construct
 the reader once and reuse it: metadata is streamed into a compact keyframe index,
-and scan files are read on demand. `v1.0-trainval` is also supported, but this reader
-does not yet implement official train/validation scene splits or a PyTorch Dataset.
+and scan files are read on demand. `v1.0-trainval` is also supported. Official
+scene-split selection and the PyTorch Dataset live in `trainer.data`.
 
 The raw scan format is `(N, 5)` float32: XYZ, intensity, ring index. Coordinates
 remain in the native LiDAR sensor frame, in meters. The returned CPU arrays are:
@@ -38,8 +56,12 @@ remain in the native LiDAR sensor frame, in meters. The returned CPU arrays are:
 | `coord` | `(N, 3)` | float32 | Raw XYZ |
 | `origin_coord` | `(N, 3)` | float32 | Independent copy of the original XYZ |
 | `strength` | `(N, 1)` | float32 | Intensity divided by 255 |
-| `feat` | `(N, 4)` | float32 | `[x, y, z, strength]` |
+| `feat` | `(N, 4)` or `(N, 7)` with RGB | float32 | XYZ, normalized intensity, optional normalized RGB |
 | `offset` | `(1,)` | int64 | `[N]` |
+
+With `rgb=True` or projection options, the reader adds raw `color`, boolean
+`color_valid` and estimated `point_timestamps_us` before constructing seven
+features. This optional path also needs Pillow and camera image files.
 
 `meta` contains sample, sensor-reading and scene tokens, the timestamp in
 microseconds, the scan path, metadata version, and coordinate-frame name.
@@ -81,14 +103,18 @@ local_views = views["local_views"]           # Four unmasked student crops.
 
 Shared voxel sampling precedes crop generation, and final sampling follows each
 view's geometry. Each view includes explicit `grid_coord`, preserved
-`origin_coord`, rebuilt four-channel `feat`, and `offset`. Intensity remains
+`origin_coord`, rebuilt four- or seven-channel `feat`, and `offset`. Intensity remains
 unchanged. The experimental voxel width is configurable; official LitePT uses
 0.05 m for nuScenes segmentation. Masked globals retain all points and add a
 boolean `mask` selecting occupied patches. Sonata's progressive schedule grows
 patch width from 0.10 to 0.40 m and the occupied-patch ratio from 30% to 70%
 linearly during the first 5% of training steps, then holds both constant. The
-ratio counts patches across this item's globals. No additional masked-coordinate
-jitter is applied in this first version.
+ratio counts patches across this item's globals. Optional extra masked-coordinate
+jitter updates the sparse grid while preserving retained feature and original
+coordinate rows; collisions keep one random representative per voxel. The MIG
+config enables sigma 0.05 m, with ordinary global/local jitter sigma 0.025 m.
+These are experimental values scaled for its 0.10 m grid. Reusable defaults
+retain disabled extra jitter for compatibility with older configurations.
 
 The caller passes the zero-based training step explicitly, including on resume;
 there is no worker-local counter. The training sampler supplies the
@@ -124,7 +150,9 @@ Switch between augmented coordinates and
 original positions to inspect crop coverage. Includes orbit/pan/zoom, point size
 and a fit button; works offline with bundled Three.js files.
 
-See [visualization/README.md](visualization/README.md) for dataset selection,
+Pass `--checkpoint /path/to/last.pt` to color sampled voxels by backbone feature
+PCA or click a voxel to see its feature similarity to the rest of the view.
+See the [viewer guide](visualization/README.md) for dataset selection, checkpoint
 options, and displaying views that have already been generated.
 
 ## SSL training
@@ -153,6 +181,15 @@ without changing the curriculum. Resume restores both networks, AdamW, the
 gradient scaler, RNG states, and the next planned data step. Changing worker
 count or output directory is supported; changing data selection, batch size,
 model, schedules, precision, gradient clipping or drop-last behavior is rejected.
+
+Each completed data epoch also retains a full snapshot as
+`OUTPUT_DIR/checkpoints/epoch_0001.pt`, `epoch_0002.pt`, and so on
+(`save_every_epoch: true`). Each file contains both student and teacher,
+including their heads, plus optimizer, scheduler, AMP scaler, RNG, W&B ID,
+configuration and the exact next data-batch position. Periodic `last.pt` saves
+remain enabled. Epoch boundaries count consumed batches, including AMP skips.
+See [checkpointing and Slurm continuation](README_CLUSTER.md#6-outputs-checkpointing-and-continuation)
+for seven-day allocations and the graceful stop/resume commands.
 
 The pipeline is:
 
@@ -190,18 +227,16 @@ entire batch has no matches, both optimizer and EMA updates are skipped.
 Sinkhorn supports distributed reductions, but this trainer does not yet wrap
 the networks/data sampler for DDP.
 
-The teacher is frozen and kept in evaluation mode to disable dropout and
-stochastic depth. LitePT uses LayerNorm throughout, as does the reference
-Sonata PTv3 backbone; there are no BatchNorm running statistics. EMA updates all
-parameters, including LayerNorm's scale and bias, after successful optimizer
-updates. Generic buffer handling averages floating buffers and copies integer
-buffers if a custom backbone contains them. AMP overflow skips EMA as well
+The teacher is frozen and kept in evaluation mode. The current LitePT backbone
+uses LayerNorm throughout, matching Sonata's normalization choice. EMA updates
+parameters and any floating buffers after successful optimizer updates;
+integer buffers are copied. Applying EMA only after successful updates differs
+from Sonata's unconditional after-step hook. AMP overflow skips EMA as well
 as the optimizer update. `global_step` counts consumed batches;
 `optimizer_steps` separately counts successful updates.
-
-The LayerNorm backbone requires a fresh training run when switching from the
-earlier BatchNorm version. Its old running-statistic buffers prevent strict
-checkpoint loading, and the normalization behavior has changed.
+When OneCycleLR is enabled, it advances only after successful optimizer updates;
+its LR and Adam beta1 cycle pause on AMP overflow or a no-match batch.
+Checkpoints separately retain the scheduler-step count for exact continuation.
 
 Optional Weights & Biases logging records these metrics and the effective
 configuration, with checkpointed run IDs and explicit training-step axes.
@@ -216,8 +251,8 @@ GEMM path, however, bypasses the autocast handling used during training. A teach
 can consequently present FP16 features to FP32 convolution weights. The
 `PointSequential` adapter casts the sparse features and temporary convolution
 parameter values together for each evaluation call using
-`torch.func.functional_call`. Stored parameters remain FP32 for EMA, and the
-teacher remains in evaluation mode. `backbone_amp=false` remains available for
+`torch.func.functional_call`. Stored parameters remain FP32 for EMA.
+`backbone_amp=false` remains available for
 experiments with an FP32 backbone. The verified native recipe uses FP16; BF16
 sparse convolutions are not covered by this verification.
 
@@ -225,9 +260,15 @@ Mask size/ratio and teacher temperature use linear warmup for the first 5%
 of steps, then remain constant. Teacher momentum uses Sonata's cosine schedule
 from 0.994 toward 1. The example learning rate uses linear warmup followed by
 cosine decay, with AdamW LR 1e-4 and weight decay 0.04. This small-batch LR
-recipe is an explicit project baseline; the reference Sonata configuration
-uses OneCycleLR, layer-wise LR scaling, and a weight-decay schedule, which this
-first trainer does not reproduce. The crop cap of 16,384 is also our baseline.
+recipe is an explicit project baseline. The separate cluster configuration
+opts into Sonata's OneCycleLR, encoder-block LR scaling and cosine weight-decay
+schedule; see [CLUSTER_MIG71.md](CLUSTER_MIG71.md) for the measured MIG batch
+and recipe. The crop cap of 16,384 is also our baseline.
+
+Before a full-week launch, see the [Sonata correctness audit](reports/sonata-pretraining-audit.md)
+and [jitter implementation report](reports/mask-jitter-implementation.md)
+for the fixed FP16 loss reduction, added masked jitter, deliberate outdoor
+adaptations and remaining test-contract failures.
 Mask generation retains the existing per-keyframe NumPy selection scope.
 
 `registry.py` now provides `MODELS`, `DATASETS`, `TRANSFORMS`, and `TRAINERS`.

@@ -39,21 +39,33 @@ enabled it includes the initial voxel coordinates and grid size.
 1. Select one real point per occupied **shared full-cloud voxel**. This follows
    Sonata's initial sampling stage and reduces near-sensor density bias before
    point-count crops. Set `presample=False` to compare cropping the raw scan.
-2. Generate two global and four local crops using Sonata's crop rule.
+2. If configured, apply shared RGB dropout: independently remove all colors
+   with `rgb_drop_probability`, and remove colors from a random
+   `rgb_point_drop_ratio` of rows with `rgb_point_drop_probability`.
+   Coordinates, intensity, point count and camera validity are preserved.
+3. Generate two global and four local crops using Sonata's crop rule.
    Global point-count fractions are 40–100% and local fractions are 10–40% of
    `min(number_of_points_after_shared_sampling, max_size)`, where `max_size=65536`.
-3. Independently augment each crop using the official LitePT nuScenes rules:
-   yaw in `[-pi, pi]` about the sensor origin with probability 0.5, isotropic
+4. Independently augment each crop using the official LitePT nuScenes rules:
+   yaw in `[-pi, pi]` about the sensor origin with probability 0.5,
+   optional roll about X then pitch about Y (disabled by default), isotropic
    scaling in `[0.9, 1.1]`, X/Y flips with probability 0.5 each, and Gaussian
-   coordinate jitter with sigma 0.005 m clipped to ±0.02 m.
-4. Convert coordinates to float32, then **sample each augmented view again** to
+   coordinate jitter. Reusable defaults are sigma 0.005 m clipped to ±0.02 m;
+   the MIG experiment config uses sigma 0.025 m clipped to ±0.10 m for both
+   globals and locals.
+5. Convert coordinates to float32, then **sample each augmented view again** to
    remove final voxel collisions and generate its explicit sparse-grid indices.
    Both sampling passes use `grid_size`, which defaults to our experimental
    0.10 m baseline.
-5. Rebuild `feat = [coord, strength]`.
-6. Copy each finished global view into `masked_global_views`. Group its points
+6. Rebuild `feat = [coord, strength]` or `[coord, strength, color/255]` when
+   camera RGB is enabled. Colors are projected before geometric augmentation.
+7. Copy each finished global view into `masked_global_views`. Group its points
    into occupied cubes of the effective `mask_size` and flag selected patches with
    a boolean `mask`.
+8. When `mask_jitter > 0`, perturb **only masked coordinates**, then sample
+   one random row per occupied voxel again. This removes collisions before
+   LitePT's sparse stem. Features and original-coordinate rows are selected
+   together with the mask; feature XYZ is not rebuilt after this extra jitter.
 
 Centers for the second global and local crops lie in the principal global crop.
 Crop membership is selected from the shared full cloud by nearest-point sorting. Thus,
@@ -71,7 +83,11 @@ from the dataset reader. The shared pass reduces density imbalance but does not 
 | `coord` | `(N, 3)`, augmented XYZ | float32 array |
 | `origin_coord` | `(N, 3)`, corresponding original XYZ | float32 array |
 | `strength` | `(N, 1)`, unchanged normalized intensity | float32 array |
-| `feat` | `(N, 4)`, current XYZ + strength | float32 array |
+| `feat` | `(N, 4)` or `(N, 7)`, XYZ before extra masked jitter + intensity + optional RGB | float32 array |
+| `color` (optional) | `(N, 3)`, raw RGB [0,255] | float32 array |
+| `color_valid` (optional) | `(N,)`, accepted camera projection | bool array |
+| `color_dropped` (dropout enabled) | `(N,)`, deliberately selected RGB removal | bool array |
+| `point_timestamps_us` (optional) | `(N,)`, estimated acquisition time | int64 array |
 | `grid_coord` | `(N, 3)`, unique nonnegative voxel indices | int64 array |
 | `grid_size` | Configured voxel width in meters | Python float |
 | `offset` | `[N]` | int64 array |
@@ -86,6 +102,84 @@ Masked global views also contain:
 | `mask_ratio` | Requested fraction of occupied patches | Python float |
 | `mask_step` | Explicit training step, scheduled mode only | Python int |
 | `mask_total_steps` | Configured training length, scheduled mode only | Python int |
+
+With extra jitter enabled, `jitter_source_index` maps retained rows to their
+teacher global's rows. Scalar `jitter_input_points`, `jitter_masked_points`,
+`jitter_output_points` and `jitter_dropped_points` describe selection before
+and after collisions. `mask_jitter` and `mask_jitter_clip` record the effective
+sigma and upper cap. These diagnostics are omitted from packed GPU inputs.
+
+### Configurable rotations and RGB
+
+`NuScenesSSLViews` accepts independent `yaw_probability`, `roll_probability`,
+`pitch_probability` and corresponding `*_max_degrees` bounds. Each selected
+angle is drawn uniformly from the symmetric range. Rotations use the LiDAR
+origin and run yaw → roll → pitch. The defaults preserve yaw probability 0.5
+and bound 180 degrees, with roll/pitch probabilities zero and bounds 2.8125
+degrees. Disabled axes do not consume random draws, preserving legacy results.
+Custom global/local transform lists continue to replace the default recipe.
+
+The separate RGB experiment config uses probabilities 0.8 for all three axes,
+yaw bound 180 degrees and roll/pitch bounds 2.8125 degrees. Raw RGB, validity
+and integer point timestamps follow every selected point row. RGB is divided
+by 255 once in `build_input_features`; intensity is already normalized by the
+reader and XYZ remains metric. See [the projection/input contract](../datasets/README_RGB.md)
+for NCore timing, camera geometry, missing colors and cache preparation.
+
+### RGB modality dropout
+
+`rgb_drop_probability=0.2` enables a 20% chance of removing all colors;
+independently, `rgb_point_drop_probability=0.5` with
+`rgb_point_drop_ratio=0.1` enables a 50% chance of zeroing RGB at exactly
+`floor(0.1 * N)` randomly selected shared-cloud rows. Both RGB probabilities
+default to zero; the RGB experiment config explicitly enables them. All three
+parameters are finite fractions in [0,1]. Enabled dropout requires color input.
+
+The two draw decisions happen once after shared voxelization and before
+global/local crops. A source point therefore keeps the same zeroed color in
+every teacher/student crop containing it. Selections include camera-unobserved
+points; `color_valid` keeps its original meaning. The additional `color_dropped`
+mask follows cropping, voxel sampling and masked-coordinate jitter, and its
+normalized RGB feature channels are zero. XYZ/intensity and point rows are
+preserved by dropout. Raw inputs and projection caches are not modified.
+
+`RGBDropout` in `color_dropout.py` provides the reusable operation.
+`return_shared=True` additionally captures `shared_input_before_rgb_dropout`
+when dropout is enabled, paired with the existing `shared_input` after dropout.
+`meta.rgb_dropout` records the parent-cloud draw outcomes and counts. Viewer
+instructions and forced demonstrations are in [the RGB guide](../datasets/README_RGB.md#rgb-dropout).
+
+### Jitter settings
+
+The active [MIG config](../configs/nuscenes_ssl_litept_s_mig71.json) uses:
+
+```python
+augment = NuScenesSSLViews(
+    grid_size=0.10,
+    jitter_sigma=0.025, jitter_clip=0.10,
+    mask_jitter=0.05, mask_jitter_clip=0.10,
+)
+```
+
+This is five times Sonata's noise and clip distances, preserving their ratios
+to the voxel width (0.10 m here versus 0.02 m in the released recipe). It is an
+experimental nuScenes choice. It does not preserve noise relative to the
+unchanged 0.10→0.40 m masking patches, and stronger jitter is not established
+as a quality improvement.
+
+Ordinary jitter is symmetrically clipped to `[-jitter_clip, jitter_clip]`.
+Extra masked jitter uses Sonata's **upper-only** clipping: `min(noise,
+mask_jitter_clip)`, with no hard lower bound. The two sets of parameters are
+independent. Sigma zero disables its noise. Reusable view/generator defaults
+retain ordinary 0.005/±0.02 m and `mask_jitter=0` so older configs do not silently
+change behavior; the cluster config explicitly enables the new mechanism.
+
+Mask selection occurs before extra jitter. Re-voxelization can reduce the
+point count and alter the retained point-mask fraction. Each occupied voxel
+keeps a uniformly selected original row without preferring masked or visible
+rows. `origin_coord`, pre-extra-jitter `feat`, intensity, masks, patch IDs and
+point identities stay aligned. This collision policy is a sparse-input
+adaptation: upstream's jitter branch does not explicitly resample its rows.
 
 An optional input `point_id` array is indexed consistently and retained for
 debugging correspondence to the raw scan. Other reader metadata is deep-copied
@@ -155,7 +249,7 @@ Torch tensors before GPU transfer. See the root README's SSL training section.
 Our `litept_v1.py` now uses:
 
 ```text
-[XYZ, intensity] -> Linear(4, 36) -> LayerNorm -> GELU
+[XYZ, intensity, optional RGB] -> Linear(4 or 7, 36) -> LayerNorm -> GELU
                 -> replace rows where mask=True with a learned 36D token
                 -> existing spatial convolution stem -> LitePT encoder
 ```
@@ -164,11 +258,11 @@ Our `litept_v1.py` now uses:
 
 | Component | Reuse / adaptation |
 | --- | --- |
-| `RandomRotate`, `RandomScale`, `RandomFlip`, `RandomJitter` | Original Sonata class bodies, with registry decorators removed. |
+| `RandomRotate`, `RandomScale`, `RandomFlip`, `RandomJitter` | Sonata geometry; local jitter adds parameter validation and an explicit zero-sigma bypass. |
 | `Compose` | Small callable-only adapter; avoids the source registry dependency. |
 | `GridSample` | Source floor/group/sort/representative pattern; training mode only. Exact voxel rows replace hash grouping, per-voxel random selection is unbiased, and aligned reference fields are included. |
 | `MultiViewGenerator` | Source principal/global/local crop and local coverage logic. Adds validation and nonempty crop clamping, returns separate dictionaries, and allows final per-view voxelization. |
-| `MaskedViewsGenerator` | NumPy adaptation of Sonata's occupied-cube grouping and fixed-count random patch selection; copies each global and retains point-aligned masks and patch IDs. |
+| `MaskedViewsGenerator` | NumPy occupied-patch selection and optional masked-coordinate jitter, with aligned collision resampling for LitePT's sparse input. |
 | `MaskSchedule` | Source `np.linspace` warmup and constant tail, evaluated with an explicit step; stores only warmup arrays. |
 | `NuScenesSSLViews` | Project-specific adapter for reader items, intensity features, default geometric recipe, final LitePT fields and masked global copies. |
 
@@ -186,6 +280,7 @@ this calculation.
 - [Sonata mask scheduler construction](https://github.com/Pointcept/Pointcept/blob/96e109d103418a5daaa375c50e1665b9f04f4a4b/pointcept/models/sonata/sonata_v1m1_base.py#L191-L209).
 - [Pointcept scheduler implementation](https://github.com/Pointcept/Pointcept/blob/96e109d103418a5daaa375c50e1665b9f04f4a4b/pointcept/utils/scheduler.py#L155-L189).
 - [Sonata occupied-patch mask generation](https://github.com/Pointcept/Pointcept/blob/96e109d103418a5daaa375c50e1665b9f04f4a4b/pointcept/models/sonata/sonata_v1m1_base.py#L293-L310).
+- [Extra masked jitter in the audited Sonata revision](https://github.com/Pointcept/Pointcept/blob/77f87abe69bf098ebccf3e9b08400963954af6ac/pointcept/models/sonata/sonata_v1m1_base.py#L385-L400).
 - [LitePT nuScenes augmentation configuration, commit 436d048](https://github.com/prs-eth/LitePT/blob/436d04801c8151faebe66a1b2d368a9711e7e6aa/configs/nuscenes/semseg-litept-small-v1m1.py#L87-L123).
 - [Sonata paper, Appendix A](https://arxiv.org/html/2503.16429v1#A1)
 

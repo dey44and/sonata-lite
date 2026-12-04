@@ -1,11 +1,17 @@
 # Training Sonata-style LitePT-S on an H200 cluster
 
+For the configured UTCN cluster, the **H200 MIG 3g.71gb** job, automatic batch
+measurement, and the Sonata-informed 80-epoch first experiment, use
+[CLUSTER_MIG71.md](CLUSTER_MIG71.md). The guide below is the original generic
+full-H200 setup and small-batch baseline.
+
 This guide recreates the project environment, checks the native GPU backends,
 and starts or resumes single-keyframe nuScenes SSL training. Run commands from
 the repository root, the directory containing `train.py`.
 
-The pinned environment has been tested on an RTX 3090. **H200 execution has not
-yet been tested in this project.** The H200 has compute capability 9.0, and
+The pinned environment has been tested on an RTX 3090 and an **H200 MIG
+3g.71gb** allocation; full-H200 execution has not been tested. The H200 has
+compute capability 9.0, and
 FlashAttention-2 supports Hopper. The installed Torch, FlashAttention, SpConv
 and torch-scatter binaries include support for this architecture; the native
 tests below verify execution on the allocated cluster GPU. See NVIDIA's
@@ -179,6 +185,27 @@ Pass the path explicitly with `--dataroot`; the supplied JSON defaults to
 will remain accessible in future jobs. If using node-local scratch, a stable
 symlink can keep the configured path unchanged between allocations.
 
+### Semantic labels for linear probing
+
+The probe dataset is prepared separately at
+`/projects/nedevschi/andreii/nuScenes-lidarseg`, using the official nuScenes
+lidarseg release and the existing raw scans. Its `v1.0-trainval` metadata
+contains the indexed 32-class taxonomy; use the official mapping to the 16
+evaluation classes and ignore the remaining labels. The shared SSL dataroot
+`/projects/nedevschi/andreii/nuScenes` keeps its original metadata.
+
+Preparation details, checksums, validation counts, and the later probe protocol
+are recorded in [reports/lidarseg-preparation.md](reports/lidarseg-preparation.md).
+This prepares the data only; it does not start a linear probe or change the SSL
+configuration. To prepare another isolated copy, choose a new output path:
+
+```bash
+.venv/bin/python scripts/prepare_lidarseg.py \
+  --archive /projects/nedevschi/andreii/sonata-lite/downloads/nuScenes-lidarseg-all-v1.0.tar.bz2 \
+  --base-root /projects/nedevschi/andreii/nuScenes \
+  --output-dir /projects/nedevschi/andreii/nuScenes-lidarseg-new
+```
+
 ## 4. Run a short real-data smoke test
 
 First verify two full training updates, including backward, AdamW and EMA:
@@ -302,19 +329,71 @@ Each output directory contains:
 | `config.json` | Effective configuration after CLI overrides |
 | `metrics.jsonl` | One metrics record per consumed training batch |
 | `last.pt` | Latest saved teacher, student, optimizer, scaler, RNG and data step |
+| `checkpoints/epoch_0001.pt`, etc. | Retained full snapshots at completed data epochs |
 | `wandb/` | Local W&B files when that logger is enabled |
 
-The supplied configuration saves `last.pt` every 1,000 batches and at normal
-completion, including completion caused by `--stop-after`. Each save replaces
-the previous `last.pt` atomically. The trainer has no scheduler-preemption
-signal handler: a killed job resumes from its latest completed checkpoint,
-not necessarily its last processed batch. For short allocations, reduce
-`save_every` in the experiment JSON before starting, or run planned chunks
-with `--stop-after` while retaining the same total horizon.
+`save_every` controls periodic `last.pt` saves: the base configuration uses
+1,000 batches and the MIG/RGB configurations use 250. The trainer also saves
+at completion, at a requested stop, and at every completed epoch. With
+`save_every_epoch: true` (the default), every completed epoch retains its own
+full `checkpoints/epoch_NNNN.pt`; an interrupted partial epoch is saved as
+`last.pt`, without being mislabeled as a completed epoch. Epoch boundaries
+follow the actual sampler's batch size and drop-last policy. They count
+consumed data batches, including batches whose AMP update was skipped.
+
+Each checkpoint contains both teacher and student, their backbones and SSL
+heads/buffers, AdamW state, OneCycleLR state and separate update/scheduler
+counters, AMP scaler, Python/NumPy/Torch/CUDA random states, effective config,
+and the W&B run ID. `data_progress` records dataset size, ordered scan-token
+fingerprint when available, batches per epoch, completed epochs and the next
+batch position within the current epoch. Deterministic sampling and per-item
+augmentation seeds reconstruct the next batch without replaying earlier ones.
+Resume rejects changed data size/order when this metadata is available; older
+checkpoints remain loadable.
+
+Writes use a unique temporary file, flush it to storage, then atomically replace
+`last.pt`. An epoch archive hardlinks that complete file, so it avoids a second
+serialization; subsequent atomic `last.pt` replacements cannot alter an older
+epoch snapshot. Cross-filesystem archive directories use a copy fallback.
+All epoch files are retained. For scale, the existing full SSL checkpoint is
+about 369 MiB, so 80 similar snapshots occupy approximately 28.8 GiB, plus
+the latest checkpoint and temporary write space.
 
 ```bash
 python -u train.py --resume runs/h200_nuscenes_ssl/last.pt --workers 4
 ```
+
+The MIG launchers request `#SBATCH --signal=B:USR1@300`: Slurm warns the batch
+shell approximately five minutes before the wall-clock limit. The shell writes
+a per-job stop file under local temporary storage. The trainer observes it
+between batches, saves `last.pt` after the current completed batch and exits.
+This avoids sending the warning to DataLoader workers. The shell waits for
+checkpointing and final logging rather than exiting on the warning. Direct
+SIGUSR1/SIGTERM to the Python main process also request a deferred stop; no
+Torch serialization is performed inside a signal handler.
+
+To request that same graceful stop manually:
+
+```bash
+scancel --batch --signal=USR1 JOB_ID
+```
+
+Resume in a new allocation from the most recent checkpoint:
+
+```bash
+sbatch slurm/train_mig71.sbatch resume /absolute/path/to/run/last.pt
+```
+
+An epoch snapshot can be supplied instead to deliberately resume that epoch's
+state. `train.py --stop-file PATH` supports the same file protocol outside
+the launchers (default environment variable: `SONATA_STOP_FILE`); use a fresh
+file path for each invocation. Node failures, forced kills, a blocked batch,
+or storage failures can prevent the final save; completed periodic and epoch
+checkpoints remain the fallback. The warning is best effort, not a Slurm
+requeue request. Jobs must be submitted again to continue.
+
+Signal semantics: [Slurm sbatch](https://slurm.schedmd.com/sbatch.html#OPT_signal),
+[Slurm scancel](https://slurm.schedmd.com/scancel.html).
 
 With `--resume` and no `--config`, configuration is loaded from the checkpoint.
 Worker count and output directory can change. Data selection, configured

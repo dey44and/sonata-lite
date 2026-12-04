@@ -1,8 +1,41 @@
 """Train the LitePT Sonata-style SSL model from a JSON configuration."""
 
 import argparse
+from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
+import signal
+
+
+@contextmanager
+def training_stop_signals(trainer):
+    """Request a stop at a completed-batch boundary; never save in a handler.
+
+    Forked DataLoader workers retain their previous signal behavior. In
+    particular, a main-process SIGTERM handler must not prevent worker shutdown.
+    """
+    owner_pid = os.getpid()
+    previous = {}
+
+    def request_stop(signum, frame):
+        if os.getpid() == owner_pid:
+            trainer.request_stop(signal.Signals(signum).name)
+            return
+        handler = previous[signum]
+        if callable(handler):
+            handler(signum, frame)
+        elif handler == signal.SIG_DFL:
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+
+    try:
+        for signum in (signal.SIGUSR1, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, request_stop)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 def main(argv=None):
@@ -11,6 +44,10 @@ def main(argv=None):
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--steps", type=int, help="Total schedule horizon; keep fixed on resume")
     parser.add_argument("--stop-after", type=int, help="Run only this many additional batches")
+    parser.add_argument(
+        "--stop-file", type=Path, default=os.environ.get("SONATA_STOP_FILE"),
+        help="Checkpoint and stop between batches when this file exists (default: SONATA_STOP_FILE)",
+    )
     parser.add_argument("--dataroot")
     parser.add_argument("--version")
     parser.add_argument("--split")
@@ -66,7 +103,11 @@ def main(argv=None):
     trainer = build_trainer({"type": "SSLTrainer", "config": config})
     if args.resume:
         trainer.load_checkpoint(args.resume)
-    trainer.run(stop_after=args.stop_after)
+    run_options = {"stop_after": args.stop_after}
+    if args.stop_file is not None:
+        run_options["stop_file"] = args.stop_file
+    with training_stop_signals(trainer):
+        trainer.run(**run_options)
 
 
 if __name__ == "__main__":

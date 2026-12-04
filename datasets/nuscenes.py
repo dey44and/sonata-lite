@@ -4,6 +4,7 @@ Read individual nuScenes LIDAR_TOP keyframes as raw NumPy point dictionaries.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,17 +54,22 @@ class NuScenesKeyframeReader:
 
     ``read`` returns ``{"point": ..., "meta": ...}``. Point fields are CPU
     NumPy arrays: coord/origin_coord ``(N, 3)``, strength ``(N, 1)``, feat
-    ``(N, 4)`` (all float32), and offset ``[N]`` (int64). Intensity is divided
-    by 255 and ring indices are excluded from the model features.
+    ``(N, 4)`` (all float32), point_id ``(N,)`` and offset ``[N]`` (int64).
+    Intensity is divided by 255 and ring indices are excluded from the model
+    features. Opt in with ``rgb=True`` or a projection-options mapping to add
+    raw ``color`` RGB in [0,255], boolean ``color_valid``, and per-point int64
+    ``point_timestamps_us``. Then ``feat`` is ``(N, 7)`` with channel order
+    ``[x, y, z, intensity/255, r/255, g/255, b/255]``. Unobserved colors are
+    zero; no points are removed. Projection runs before spatial sampling.
 
     These are RAW scans: there is no cropping, augmentation, sweep aggregation,
     grid sampling, or tensor conversion. Future spatial transforms must rebuild
-    feat from the transformed coord and strength, and preserve the corresponding
+    feat from transformed coord, strength and optional color, and preserve corresponding
     unaugmented origin_coord rows.
     """
 
     def __init__(
-        self, dataroot: str | Path, *, version: str = "v1.0-mini"
+        self, dataroot: str | Path, *, version: str = "v1.0-mini", rgb=None
     ) -> None:
         self.dataroot = Path(dataroot).expanduser().resolve()
         if not self.dataroot.is_dir():
@@ -71,6 +77,8 @@ class NuScenesKeyframeReader:
         if not version or Path(version).name != version or version in {".", ".."}:
             raise ValueError("version must name a metadata directory, e.g. 'v1.0-mini'")
         self.version = version
+        self.rgb_config = self._rgb_options(rgb)
+        self._rgb_projector = None
         metadata_dir = self.dataroot / version
 
         lidar_sensor_tokens = {
@@ -121,10 +129,32 @@ class NuScenesKeyframeReader:
 
         if not self._keyframes:
             raise ValueError(f"No LIDAR_TOP keyframes found in {metadata_dir}")
-        self.sample_tokens = tuple(token for token in sample_scenes if token in self._keyframes)
+        self.sample_tokens = tuple(self._keyframes)
 
     def __len__(self) -> int:
         return len(self._keyframes)
+
+    @staticmethod
+    def _rgb_options(rgb):
+        if rgb is None or rgb is False:
+            return None
+        if rgb is True:
+            return {}
+        if not isinstance(rgb, Mapping):
+            raise ValueError("rgb must be a boolean or a mapping of projection options")
+        options = dict(rgb)
+        enabled = options.pop("enabled", True)
+        if type(enabled) is not bool:
+            raise ValueError("rgb.enabled must be a boolean")
+        allowed = {"cache_dir", "metadata_cache_dir", "max_time_delta_us", "occlusion_tolerance_m"}
+        unknown = set(options) - allowed
+        if unknown:
+            raise ValueError(f"unknown RGB projection options: {sorted(unknown)}")
+        return options if enabled else None
+
+    @property
+    def feature_dim(self):
+        return 7 if self.rgb_config is not None else 4
 
     def read(self, sample_token: str) -> dict:
         """Read a fresh raw point dictionary and metadata for ``sample_token``."""
@@ -144,6 +174,7 @@ class NuScenesKeyframeReader:
             "origin_coord": coord.copy(),
             "strength": strength,
             "feat": np.concatenate((coord, strength), axis=1),
+            "point_id": np.arange(len(coord), dtype=np.int64),
             "offset": np.array([coord.shape[0]], dtype=np.int64),
         }
         meta = {
@@ -155,4 +186,24 @@ class NuScenesKeyframeReader:
             "coordinate_frame": "LIDAR_TOP",
             "version": self.version,
         }
+        if self.rgb_config is not None:
+            # Timing must precede filtering: the HDL-32E model uses raw order.
+            if self._rgb_projector is None:
+                from .nuscenes_rgb import NuScenesRGBProjector
+
+                self._rgb_projector = NuScenesRGBProjector(
+                    self.dataroot, self.version, **self.rgb_config
+                )
+            projected = self._rgb_projector.colorize(raw, meta)
+            from augmentation.features import build_input_features
+
+            point["color"] = np.ascontiguousarray(projected["color"], dtype=np.float32)
+            point["color_valid"] = np.ascontiguousarray(projected["color_valid"], dtype=bool)
+            point["point_timestamps_us"] = np.ascontiguousarray(
+                projected["point_timestamps_us"], dtype=np.int64
+            )
+            if point["color_valid"].shape != (len(raw),) or point["point_timestamps_us"].shape != (len(raw),):
+                raise ValueError("RGB projection metadata must preserve every raw LiDAR row")
+            point["feat"] = build_input_features(coord, strength, point["color"])
+            meta["rgb_projection"] = projected["provenance"]
         return {"point": point, "meta": meta}

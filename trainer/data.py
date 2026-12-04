@@ -37,12 +37,14 @@ class NuScenesSSLDataset(Dataset):
         *,
         version="v1.0-mini",
         augmentation=None,
+        rgb=None,
         scene_names: Sequence[str] | None = None,
         split: str | None = None,
         seed=42,
         max_samples: int | None = None,
     ):
-        self.reader = NuScenesKeyframeReader(dataroot, version=version)
+        reader_options = {} if rgb is None else {"rgb": rgb}
+        self.reader = NuScenesKeyframeReader(dataroot, version=version, **reader_options)
         self.seed = int(seed)
         if self.seed < 0:
             raise ValueError("seed must be nonnegative")
@@ -100,6 +102,10 @@ class NuScenesSSLDataset(Dataset):
 
     def __len__(self):
         return len(self.sample_tokens)
+
+    @property
+    def feature_dim(self):
+        return self.reader.feature_dim
 
     def __getitem__(self, request):
         index, step = request if isinstance(request, tuple) else (request, 0)

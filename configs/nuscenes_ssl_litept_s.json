@@ -1,23 +1,23 @@
 {
   "seed": 42,
   "device": "cuda",
-  "total_steps": 351600,
-  "batch_size": 16,
-  "num_workers": 8,
+  "total_steps": 10000,
+  "batch_size": 2,
+  "num_workers": 4,
   "amp": "float16",
   "gradient_clip": 3.0,
-  "output_dir": "/runs/sonata_lite",
+  "output_dir": "runs/nuscenes_ssl_litept_s",
   "log_every": 10,
-  "save_every": 250,
+  "save_every": 1000,
   "wandb": {
-    "enabled": true,
+    "enabled": false,
     "project": "sonata-lite",
     "mode": "online",
     "log_every": 10
   },
   "dataset": {
     "type": "NuScenesSSLDataset",
-    "dataroot": "~/nuScenes",
+    "dataroot": "~/Datasets/nuScenes",
     "version": "v1.0-trainval",
     "split": "train",
     "seed": 42,
@@ -29,7 +29,7 @@
       "max_size": 16384,
       "mask_schedule": {
         "type": "MaskSchedule",
-        "total_steps": 351600,
+        "total_steps": 10000,
         "mask_size_start": 0.1,
         "mask_size_base": 0.4,
         "mask_ratio_start": 0.3,
@@ -67,16 +67,13 @@
   },
   "optimizer": {
     "type": "AdamW",
-    "lr": 0.0006666666666666666,
-    "weight_decay": 0.04,
-    "layer_decay": 0.9
+    "lr": 0.0001,
+    "weight_decay": 0.04
   },
   "lr_schedule": {
-    "type": "OneCycleLR",
-    "pct_start": 0.05,
-    "anneal_strategy": "cos",
-    "div_factor": 10.0,
-    "final_div_factor": 1000.0
+    "start_value": 1e-06,
+    "final_value": 1e-06,
+    "warmup_ratio": 0.05
   },
   "teacher_temperature": {
     "start_value": 0.04,
@@ -87,10 +84,5 @@
     "base_value": 0.994,
     "final_value": 1.0
   },
-  "prefetch_factor": 1,
-  "drop_last": true,
-  "weight_decay_schedule": {
-    "final_value": 0.2,
-    "warmup_ratio": 0.0
-  }
+  "save_every_epoch": true
 }

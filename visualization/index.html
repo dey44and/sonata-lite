@@ -13,6 +13,9 @@
       h1 { font-size: 18px; font-weight: 600; margin: 0 0 12px; }
       .controls { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px 20px; }
       label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: #b5c1d0; }
+      #color-control[hidden] { display: none; }
+      #rgb-drop-control[hidden] { display: none; }
+      #sweep-control[hidden] { display: none; }
       select, button { font: inherit; color: #e9eef5; background: #1c2633; border: 1px solid #455467; border-radius: 5px; min-height: 34px; padding: 5px 10px; }
       select:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid #74c5ff; outline-offset: 2px; }
       button { cursor: pointer; }
@@ -26,12 +29,20 @@
       output { color: #e9eef5; min-width: 28px; }
       main { min-height: 220px; flex: 1; position: relative; overflow: hidden; }
       canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+      canvas[data-color-mode="similarity"] { cursor: crosshair; }
+      #selected-point-marker { position: absolute; width: 12px; height: 12px; border: 2px solid #10151c; border-radius: 50%; box-shadow: 0 0 0 1px #f7faff; transform: translate(-50%, -50%); pointer-events: none; }
       #status { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 28px; text-align: center; background: #10151ce8; white-space: pre-wrap; }
       #status[hidden] { display: none; }
       #status[data-state="error"] { color: #ffb7ac; }
+      #viewport[data-background="white"], #viewport[data-background="white"] #status { background: #fff; color: #252c35; }
+      #viewport[data-background="white"] #status[data-state="error"] { color: #9b2822; }
       footer { padding: 10px 20px; border-top: 1px solid #303b49; color: #b5c1d0; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
       #view-info { color: #e9eef5; }
       #sample-info { color: #95a4b7; }
+      #feature-info[data-state="error"] { color: #ffb7ac; }
+      #sweep-info[data-state="error"] { color: #ffb7ac; }
+      #similarity-legend:not([hidden]) { display: flex; align-items: center; gap: 8px; }
+      .spectral-scale { width: min(160px, 35vw); height: 7px; border-radius: 3px; background: linear-gradient(to right, #5e4fa2, #3288bd, #66c2a5, #abdda4, #e6f598, #ffffbf, #fee08b, #fdae61, #f46d43, #d53e4f, #9e0142); }
       .hint { color: #95a4b7; }
       @media (max-width: 600px) { header { padding: 12px; } .controls { gap: 10px; } footer { padding: 8px 12px; } }
     </style>
@@ -43,6 +54,9 @@
     <header>
       <h1>nuScenes SSL views</h1>
       <div class="controls">
+        <label id="sweep-control" hidden>Sweeps
+          <select id="sweep-select" disabled aria-describedby="sweep-info" aria-label="Select the number of LiDAR sweeps"></select>
+        </label>
         <label>View
           <select id="view-select" disabled aria-label="Select a point cloud view"></select>
         </label>
@@ -52,22 +66,36 @@
             <option value="origin_coord">Original positions</option>
           </select>
         </label>
+        <label id="color-control" hidden>Color by
+          <select id="color-select" aria-describedby="feature-info">
+            <option value="height">Original height</option>
+            <option value="rgb">Camera RGB</option>
+            <option value="pca">Feature PCA</option>
+            <option value="similarity">Point similarity</option>
+          </select>
+        </label>
         <label>Point size
           <span class="size-control"><input id="point-size" type="range" min="1" max="6" step="0.5" value="2"><output id="point-size-value" for="point-size">2 px</output></span>
         </label>
         <label class="mask-control"><input id="show-masked" type="checkbox" checked disabled>Highlight masked features</label>
+        <label id="rgb-drop-control" class="mask-control" hidden><input id="show-rgb-dropped" type="checkbox" disabled aria-describedby="rgb-dropout-info">Highlight RGB dropout</label>
         <button id="fit-view" disabled>Fit view</button>
       </div>
     </header>
     <main id="viewport">
       <canvas id="point-cloud" aria-label="Interactive 3D point cloud"></canvas>
+      <span id="selected-point-marker" aria-hidden="true" hidden></span>
       <div id="status" role="status" aria-live="polite" data-state="loading">Loading point cloud views…</div>
     </main>
     <footer>
       <div id="view-info">Waiting for views.</div>
       <div id="sample-info"></div>
+      <div id="sweep-info" role="status" aria-live="polite"></div>
       <div id="mask-info"></div>
+      <div id="rgb-dropout-info"></div>
       <div id="color-info"></div>
+      <div id="feature-info" role="status" aria-live="polite"></div>
+      <div id="similarity-legend" aria-label="Relative feature similarity" hidden><span>Low</span><span class="spectral-scale" aria-hidden="true"></span><span>High</span></div>
       <div class="hint">Drag: orbit · Right drag / two fingers: pan · Scroll / pinch: zoom · Z is up. Switching views keeps the camera; use Fit view to recenter.</div>
     </footer>
     <script>

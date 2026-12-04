@@ -7,9 +7,93 @@ python visualize_views.py --sample-index 0 --seed 42
 ```
 
 The script reads one nuScenes `LIDAR_TOP` keyframe, runs the existing
-`NuScenesSSLViews` pipeline, and opens `http://127.0.0.1:8765/`. The default dataset
-root is `$HOME/Datasets/nuScenes`, version `v1.0-mini`. Keep the script
-running while using the viewer; stop it with Ctrl+C.
+`NuScenesSSLViews` pipeline, and opens `http://127.0.0.1:8765/`. Pass your dataset
+root with `--dataroot`. The default version is `v1.0-mini`. Keep the script
+running while using the viewer and stop it with Ctrl+C.
+
+Add `--white-background` for a white 3D viewport and gray masked points.
+Use **Highlight masked features** to toggle the gray overlay in any color mode.
+
+Pass `--rgb` to project the six nuScenes cameras onto the raw points using
+estimated NCore-style acquisition times, then choose **Camera RGB** in the
+color dropdown. This works without a checkpoint. Optional `--rgb-cache-dir`
+and `--rgb-metadata-cache-dir` reuse computed colors and streamed metadata.
+Seven-channel checkpoints automatically enable RGB and use the saved RGB
+projection settings when available. The cache flags override the saved paths.
+See [RGB input preparation](../datasets/README_RGB.md) for normalization,
+projection assumptions, cache preparation and complete examples.
+
+The first RGB read builds an index of the full version's camera and ego-pose
+metadata, even when displaying one frame. For `v1.0-trainval`, this can take
+several minutes on shared storage. The viewer reports metadata preparation
+separately from crop generation. Reuse the training cache on this cluster:
+
+```bash
+.venv/bin/python visualize_views.py \
+  --dataroot /projects/nedevschi/andreii/nuScenes \
+  --version v1.0-trainval --white-background --rgb \
+  --rgb-metadata-cache-dir /projects/nedevschi/andreii/sonata-lite/rgb_cache/metadata \
+  --rgb-cache-dir /projects/nedevschi/andreii/sonata-lite/rgb_cache/ncore_v1 \
+  --sample-token 19cdedb01aaf4e94986dae67917df722 \
+  --mask-size 10 --mask-ratio 0.7
+```
+
+Metadata indices are reusable across cluster nodes despite different local
+filesystem device numbers or status timestamps. An open reader treats metadata
+as fixed and does not recheck it while loading points. After intentionally
+replacing dataset metadata, stop/restart readers and refresh the metadata cache.
+`--mask-size` is a width in **meters**: `10` means 10 m patches, while the
+current training configuration schedules widths from 0.5 m to 2 m.
+
+## Compare one and four sweeps
+
+The CLI viewer includes a **Sweeps** dropdown with **Current sweep** and
+**Current + previous 3 sweeps**. Start with the same command as before; the
+single sweep loads first and the additional sweeps load on the first switch.
+Both results and their backbone features are cached independently, so returning
+to the single sweep restores the original result.
+
+The four-sweep option follows the preceding `LIDAR_TOP` scan records, including
+unannotated sweeps, within the same scene. These are consecutive LiDAR sweeps,
+not four annotated keyframes. The footer reports the actual number available
+and the time span; the start of a scene can have fewer than four. A missing
+scan file produces an explicit error while the previous display remains usable.
+
+Each preceding scan is aligned into the current LiDAR frame using its recorded
+ego pose and sensor calibration. The coordinates already include within-sweep
+ego compensation, so that compensation is not applied a second time. With
+RGB enabled, camera RGB is computed separately on each original scan before it is
+transformed and concatenated. Four-channel and seven-channel checkpoints keep
+their existing input feature definitions; sweep age is diagnostic metadata,
+not an additional model input. Aggregation affects this viewer only.
+
+For comparison, select **Shared keyframe** and keep the same camera, coordinate
+mode and color mode while switching sweeps. Both modes use the same seed and
+augmentation settings. Different point populations can still change voxel
+representatives, crops and masking draws. **Feature PCA** fits a separate basis
+for each view and sweep mode, so an exact RGB match is not a comparison of
+feature equality. Ego alignment does not compensate object motion; moving cars
+can leave temporal trails in the four-sweep cloud.
+
+## Augmentation controls
+
+`--{yaw,roll,pitch}-probability` and `--{yaw,roll,pitch}-max-degrees` configure
+the geometric rotations. Defaults retain yaw probability 0.5 / ±180 degrees
+and disable roll/pitch. Camera colors stay attached to their original point
+rows when viewing augmented positions.
+
+For RGB dropout inspection, additionally pass
+`--rgb-drop-probability 0.2 --rgb-point-drop-probability 0.5
+--rgb-point-drop-ratio 0.1`. The viewer opens in **Camera RGB** mode and adds
+matched shared-cloud entries **before** and **after RGB dropout**. The footer
+shows which random operation fired. Select **Highlight RGB dropout** to mark
+deliberately selected points in cyan; the actual model RGB remains black.
+Camera-projection gaps are counted separately and keep their original validity.
+
+To force a visible partial-dropout demonstration, set the probabilities to
+`0` and `1`, respectively; to erase all RGB, set them to `1` and `0`.
+Changing these viewer flags does not modify the training config. Complete
+commands are in [the RGB dropout guide](../datasets/README_RGB.md#inspect-the-dropout-in-the-viewer).
 
 ```bash
 python visualize_views.py \
@@ -78,9 +162,50 @@ extra crops or noise are generated by the viewer.
 Drag to orbit, right-drag to pan, and scroll to zoom. Z is up. Axis colors are
 X red, Y green, Z blue. Point colors use original height with one shared scale,
 so a point keeps its color after augmentation, except when highlighting masked
-features. Pink shows where the model replaces embedded features with its learned
-mask token; the viewer displays the original points and does not run the model.
-It reads the pipeline's boolean mask rather than generating a separate one.
+features. Pink marks the voxels where the model substitutes its learned mask
+token. The viewer reads this mask from the augmentation result.
+
+## Inspect backbone features
+
+Run the viewer in the project's model environment and pass a Sonata-Lite SSL
+checkpoint:
+
+```bash
+python visualize_views.py \
+  --dataroot /path/to/nuScenes \
+  --version v1.0-mini \
+  --sample-index 0 \
+  --checkpoint /path/to/last.pt \
+  --device cuda
+```
+
+The checkpoint's student encoder is the default, matching the public Sonata demos.
+Pass `--backbone-source teacher` to inspect the EMA teacher. Omit `--device` to
+use CUDA when available and CPU otherwise, or select a device with `--device cpu`
+or `--device cuda:1`.
+The viewer uses the checkpoint's backbone settings. `--backbone-config` accepts
+a JSON override when a different runtime configuration is needed. For standalone
+LitePT encoder weights, pass the matching backbone JSON with `--backbone-config`.
+
+- **Feature PCA** projects the displayed view's voxel features to RGB. The color
+  basis is fitted per view. `--pca-style sonata` is the default and uses Sonata's
+  six-component blend. [Sonata PCA demo](https://github.com/facebookresearch/sonata/blob/main/demo/0_pca.py)
+
+  Pass `--pca-style utonia` with `--checkpoint` to project the loaded LitePT
+  features using Utonia's outdoor blend. It combines components 1–3, 4–6, and
+  10–12 with weights 0.4, 0.2, and 0.4 before normalizing the RGB channels.
+  [Utonia outdoor PCA demo](https://github.com/Pointcept/Utonia/blob/main/demo/7_pca_outdoor.py#L26-L37)
+- **Point similarity** lets you click a voxel to compare its feature with every
+  displayed voxel in the same view. The heatmap uses cosine similarity with
+  per-selection contrast. Teal and blue show lower scores, yellow and red show
+  higher scores, and a ring marks the selected voxel. [Sonata similarity demo](https://github.com/facebookresearch/sonata/blob/main/demo/1_similarity.py)
+
+Feature colors are available on the sampled shared keyframe and sampled crops,
+including masked globals. Inference uses the model input coordinates and the
+crop's actual mask. Both coordinate displays preserve the same voxel order and
+feature colors. The first feature request runs the backbone for that view and
+later picks reuse its features. The raw keyframe and unsampled inputs use height
+colors. Launch without `--checkpoint` for the NumPy-only crop viewer.
 
 To inspect an **already generated** result, call the same server directly:
 

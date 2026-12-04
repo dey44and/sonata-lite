@@ -1,6 +1,7 @@
 """Construct project components with the existing OpenMMLab-style registry."""
 
 from copy import deepcopy
+import inspect
 
 from registry import DATASETS, MODELS, TRAINERS, TRANSFORMS
 
@@ -21,7 +22,7 @@ def build_transform(config):
 
     for name in augmentation.__all__:
         cls = getattr(augmentation, name)
-        if name not in TRANSFORMS:
+        if inspect.isclass(cls) and name not in TRANSFORMS:
             TRANSFORMS.register_module(name=name, module=cls)
     config = deepcopy(config)
     if isinstance(config.get("mask_schedule"), dict):

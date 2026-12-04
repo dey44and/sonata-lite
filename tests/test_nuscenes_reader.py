@@ -66,6 +66,8 @@ def test_keyframe_fields_and_metadata(dataset):
     np.testing.assert_array_equal(point["origin_coord"], raw[:, :3])
     np.testing.assert_array_equal(point["strength"], [[1], [0.5]])
     np.testing.assert_array_equal(point["feat"], [[1, -2, 3, 1], [-4, 5, -6, 0.5]])
+    np.testing.assert_array_equal(point["point_id"], [0, 1])
+    assert point["point_id"].dtype == np.int64
     np.testing.assert_array_equal(point["offset"], [2])
     assert point["offset"].dtype == np.int64
     for key in ("coord", "origin_coord", "strength", "feat"):

@@ -1,6 +1,7 @@
 """Numerical, correspondence and gradient checks without sparse GPU dependencies."""
 
 from datetime import timedelta
+import math
 from pathlib import Path
 
 import pytest
@@ -125,6 +126,34 @@ def test_no_overlap_returns_finite_differentiable_zero():
     assert result.matched.item() == result.matched_views.item() == 0
     result.loss.backward()
     torch.testing.assert_close(student.grad, torch.zeros_like(student))
+
+
+@pytest.mark.parametrize("overlap", [True, False], ids=["matched", "no_matches"])
+def test_fp16_score_reduction_overflow_cannot_poison_loss_or_gradients(overlap):
+    # Every score is a valid cosine similarity, but their FP16 sum overflows.
+    student = torch.full((32, 4096), .5, dtype=torch.float16, requires_grad=True)
+    teacher = torch.zeros_like(student, requires_grad=True)
+    assert torch.isinf(student.sum())
+    coord = torch.zeros(32, 3)
+    coord[:, 0] = torch.arange(32)
+    student_point = {"origin_coord": coord, "offset": torch.tensor([32])}
+    teacher_point = {"origin_coord": coord if overlap else coord + 1000,
+                     "offset": torch.tensor([32])}
+    result = matched_distillation_loss(
+        student, teacher, student_point, teacher_point, [0],
+        teacher_temp=.07, student_temp=.1, match_max_r=.32,
+    )
+    assert torch.isfinite(result.loss)
+    assert result.loss.dtype == torch.float32
+    assert result.loss.item() == pytest.approx(math.log(4096) if overlap else 0.0)
+    assert result.matched.item() == (32 if overlap else 0)
+    assert result.matched_views.item() == int(overlap)
+    result.loss.backward()
+    assert student.grad is not None
+    assert torch.isfinite(student.grad).all()
+    if not overlap:
+        assert torch.count_nonzero(student.grad).item() == 0
+    assert teacher.grad is None
 
 
 class TinyBackbone(nn.Module):

@@ -9,9 +9,12 @@ Adapted from:
 
 import copy
 from collections.abc import Mapping
+from numbers import Real
 
 import numpy as np
 
+from .features import build_input_features
+from .color_dropout import RGBDropout
 from .masking import MaskedViewsGenerator
 from .transforms import (
     Compose,
@@ -61,7 +64,10 @@ class MultiViewGenerator:
         max_size=65536,
         center_height_scale=(0, 1),
         shared_global_view=False,
-        view_keys=("coord", "origin_coord", "strength", "point_id"),
+        view_keys=(
+            "coord", "origin_coord", "strength", "point_id",
+            "color", "color_valid", "color_dropped", "point_timestamps_us",
+        ),
         *,
         min_points=1,
         view_transform=None,
@@ -188,19 +194,59 @@ class _PrepareLitePTView:
         point = self.sampler(point)
         point.pop("index", None)
         point.pop("index_valid_keys", None)
-        # We get the features by concatenating the coords, and the intensity.
-        point["feat"] = np.concatenate((point["coord"], point["strength"]), axis=1)
+        point["feat"] = build_input_features(
+            point["coord"], point["strength"], point.get("color")
+        )
         return point
 
 
-def _nuscenes_geometry():
-    # Official LitePT nuScenes recipe; intensity has already been divided by
-    # 255 in the reader, and is not modified here.
+def _nuscenes_geometry(
+    jitter_sigma=0.005,
+    jitter_clip=0.02,
+    *,
+    yaw_probability=0.5,
+    yaw_max_degrees=180.0,
+    roll_probability=0.0,
+    roll_max_degrees=180.0 / 64,
+    pitch_probability=0.0,
+    pitch_max_degrees=180.0 / 64,
+):
+    # LitePT nuScenes geometry, with separately configurable jitter distances.
+    # Intensity is already divided by 255 in the reader and is not modified.
+    rotations = []
+    for name, axis, probability, degrees in (
+        ("yaw", "z", yaw_probability, yaw_max_degrees),
+        ("roll", "x", roll_probability, roll_max_degrees),
+        ("pitch", "y", pitch_probability, pitch_max_degrees),
+    ):
+        if (
+            isinstance(probability, (bool, np.bool_))
+            or not isinstance(probability, Real)
+            or not np.isfinite(probability)
+            or not 0 <= probability <= 1
+        ):
+            raise ValueError(f"{name}_probability must be a finite number in [0, 1]")
+        if (
+            isinstance(degrees, (bool, np.bool_))
+            or not isinstance(degrees, Real)
+            or not np.isfinite(degrees)
+            or not 0 <= degrees <= 180
+        ):
+            raise ValueError(f"{name}_max_degrees must be a finite number in [0, 180]")
+        # Omit disabled rotations so old configurations retain their RNG stream.
+        if probability > 0 and degrees > 0:
+            fraction = float(degrees) / 180.0
+            rotations.append(
+                RandomRotate(
+                    angle=[-fraction, fraction], axis=axis,
+                    center=[0, 0, 0], p=float(probability),
+                )
+            )
     return (
-        RandomRotate(angle=[-1, 1], axis="z", center=[0, 0, 0], p=0.5),
+        *rotations,
         RandomScale(scale=[0.9, 1.1]),
         RandomFlip(p=0.5),
-        RandomJitter(sigma=0.005, clip=0.02),
+        RandomJitter(sigma=jitter_sigma, clip=jitter_clip),
     )
 
 
@@ -215,8 +261,9 @@ class NuScenesSSLViews:
     Returns CPU NumPy arrays and a deep copy of metadata. The two global views
     are teacher inputs, and both of them are used to generate the student masked views.
     The four local views remain student inputs.
-    Masking selects occupied patches from the global views.
-    It keeps geometry and raw features intact, with no extra masked coordinate jitter.
+    Masking selects occupied patches from the global views. Optional extra
+    masked-coordinate jitter preserves feature and original-coordinate rows,
+    then samples again to keep sparse voxel indices unique.
 
     Set global_transform/local_transform to an empty tuple to disable geometry.
     Seed both random and numpy.random for reproducibility.
@@ -224,6 +271,11 @@ class NuScenesSSLViews:
     to use Sonata-style progressive masking. Without a schedule, masking is fixed to the provided values.
     Pass `return_shared=True` to retain the exact input to crop generation for
     visualization, including the initial voxel indices when presampling is enabled.
+
+    The default geometry rotates each crop independently about the sensor origin.
+    Rotation order is yaw (Z), roll (X), then pitch (Y), followed by scale, flips
+    and jitter. Probabilities and maximum absolute angles in degrees are configurable
+    per axis; roll and pitch are disabled by default for backward compatibility.
     """
 
     def __init__(
@@ -239,15 +291,45 @@ class NuScenesSSLViews:
         presample=True,
         global_transform=None,
         local_transform=None,
+        jitter_sigma=0.005,
+        jitter_clip=0.02,
+        yaw_probability=0.5,
+        yaw_max_degrees=180.0,
+        roll_probability=0.0,
+        roll_max_degrees=180.0 / 64,
+        pitch_probability=0.0,
+        pitch_max_degrees=180.0 / 64,
+        rgb_drop_probability=0.0,
+        rgb_point_drop_probability=0.0,
+        rgb_point_drop_ratio=0.1,
         mask_size=0.4,
         mask_ratio=0.3,
         mask_schedule=None,
+        mask_jitter=0.0,
+        mask_jitter_clip=0.02,
     ):
         if not isinstance(presample, bool):
             raise TypeError("presample must be a boolean")
         self.presampler = GridSample(grid_size) if presample else None
-        global_transform = _nuscenes_geometry() if global_transform is None else global_transform
-        local_transform = _nuscenes_geometry() if local_transform is None else local_transform
+        self.rgb_dropout = RGBDropout(
+            probability=rgb_drop_probability,
+            point_probability=rgb_point_drop_probability,
+            point_ratio=rgb_point_drop_ratio,
+        )
+        # Build independent default transforms, validating their parameters
+        # even if a caller supplies a custom geometry sequence.
+        geometry_options = dict(
+            yaw_probability=yaw_probability,
+            yaw_max_degrees=yaw_max_degrees,
+            roll_probability=roll_probability,
+            roll_max_degrees=roll_max_degrees,
+            pitch_probability=pitch_probability,
+            pitch_max_degrees=pitch_max_degrees,
+        )
+        default_global = _nuscenes_geometry(jitter_sigma, jitter_clip, **geometry_options)
+        default_local = _nuscenes_geometry(jitter_sigma, jitter_clip, **geometry_options)
+        global_transform = default_global if global_transform is None else global_transform
+        local_transform = default_local if local_transform is None else local_transform
         view_transform = (_PrepareLitePTView(grid_size),)
         self.generator = MultiViewGenerator(
             global_view_num=global_view_num,
@@ -261,14 +343,15 @@ class NuScenesSSLViews:
             view_transform=view_transform,
         )
         self.mask_generator = MaskedViewsGenerator(
-            mask_size, mask_ratio, mask_schedule=mask_schedule
+            mask_size, mask_ratio, mask_schedule=mask_schedule,
+            mask_jitter=mask_jitter, mask_jitter_clip=mask_jitter_clip,
         )
 
     def __call__(self, item, *, step=None, return_shared=False):
         if not isinstance(item, Mapping):
             raise TypeError("reader item must be a mapping with point and meta")
         point = item["point"]
-        _validate_arrays(point, ("origin_coord", "strength", "point_id"))
+        _validate_arrays(point, self.generator.view_keys)
         for key, width in (("origin_coord", 3), ("strength", 1)):
             array = point[key]
             if not np.issubdtype(array.dtype, np.floating):
@@ -277,10 +360,37 @@ class NuScenesSSLViews:
                 raise ValueError(f"{key} must have shape (N, {width})")
             if not np.isfinite(array).all():
                 raise ValueError(f"{key} must contain finite values")
+        if "color" in point:
+            # Validate before crop selection, including points a crop may omit.
+            build_input_features(point["coord"], point["strength"], point["color"])
+        for key in ("color_valid", "color_dropped"):
+            if key in point:
+                valid = point[key]
+                if "color" not in point:
+                    raise ValueError(f"{key} requires color")
+                if valid.shape != (len(point["coord"]),) or valid.dtype != np.bool_:
+                    raise ValueError(f"{key} must be a boolean array shaped (N,)")
+        if "point_timestamps_us" in point:
+            timestamps = point["point_timestamps_us"]
+            if (
+                timestamps.shape != (len(point["coord"]),)
+                or timestamps.dtype.kind not in "fiu"
+                or not np.isfinite(timestamps).all()
+            ):
+                raise ValueError("point_timestamps_us must be finite real numbers shaped (N,)")
         # Keep only the necessary keys for views
         base = {key: point[key] for key in self.generator.view_keys if key in point}
         if self.presampler is not None:
             base = self.presampler(base)
+        before_rgb_dropout = None
+        dropout_stats = None
+        if self.rgb_dropout.enabled:
+            if "color" not in base:
+                raise ValueError("enabled RGB dropout requires point color")
+            if return_shared:
+                before_rgb_dropout = copy.deepcopy(base)
+                before_rgb_dropout.setdefault("color_dropped", np.zeros(len(base["coord"]), dtype=bool))
+            base, dropout_stats = self.rgb_dropout.apply(base)
         shared_input = copy.deepcopy(base) if return_shared else None
         # Keep only the necessary keys for views
         base = {key: base[key] for key in self.generator.view_keys if key in base}
@@ -290,6 +400,10 @@ class NuScenesSSLViews:
         result["masked_global_views"] = self.mask_generator(result["global_views"], step=step)
         # Copy the metadata from the input
         result["meta"] = copy.deepcopy(item["meta"])
+        if dropout_stats is not None:
+            result["meta"]["rgb_dropout"] = dropout_stats
         if return_shared:
             result["shared_input"] = shared_input
+            if before_rgb_dropout is not None:
+                result["shared_input_before_rgb_dropout"] = before_rgb_dropout
         return result

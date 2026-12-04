@@ -1,8 +1,10 @@
 """Browser payload correspondence and the local viewer's HTTP integration."""
 
 import json
+from pathlib import Path
 import random
-from threading import Thread
+from threading import Event, Thread
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
@@ -47,6 +49,47 @@ def test_payload_keeps_exact_view_points_and_original_correspondences():
     assert "seed" not in views["meta"]
     np.testing.assert_array_equal(original["coord"], [[1, 2, 3], [4, 5, 6]])
     assert len(make_payload(views)["views"]) == 6
+
+
+def test_payload_preserves_camera_rgb_and_validity_in_each_views_point_order():
+    views, original = example_views()
+    original["color"] = np.array([[0, 0, 0], [255, 127.5, 63.75]], dtype=np.float32)
+    original["color_valid"] = np.array([False, True])
+    for point in views["global_views"] + views["local_views"]:
+        point["color"] = original["color"][[1]].copy()
+        point["color_valid"] = original["color_valid"][[1]].copy()
+    views["shared_input"] = {
+        key: value[::-1].copy() for key, value in original.items()
+    }
+    payload = make_payload(views, original=original)
+    raw, shared, *crops = payload["views"]
+    assert raw["color"] == [[0, 0, 0], [1, 0.5, 0.25]]
+    assert raw["color_valid"] == [False, True]
+    assert shared["color"] == [[1, 0.5, 0.25], [0, 0, 0]]
+    assert shared["color_valid"] == [True, False]
+    assert shared["origin_coord"] == original["origin_coord"][::-1].tolist()
+    for crop in crops:
+        assert crop["color"] == [[1, 0.5, 0.25]]
+        assert crop["color_valid"] == [True]
+        assert crop["origin_coord"] == original["origin_coord"][[1]].tolist()
+    assert all("features" not in entry for entry in payload["views"])
+    np.testing.assert_array_equal(original["color"][1], [255, 127.5, 63.75])
+
+
+@pytest.mark.parametrize(
+    "color, valid",
+    [
+        (np.zeros((1, 3)), np.ones(2, dtype=bool)),
+        (np.zeros((2, 3)), np.ones(1, dtype=bool)),
+        (np.zeros((2, 3)), np.ones(2, dtype=np.int32)),
+        (np.array([[0, 0, 0], [256, 0, 0]]), np.ones(2, dtype=bool)),
+    ],
+)
+def test_payload_rejects_invalid_or_misaligned_camera_rgb(color, valid):
+    views, original = example_views()
+    original.update(color=color, color_valid=valid)
+    with pytest.raises(ValueError):
+        make_payload(views, original=original)
 
 
 def test_payload_includes_actual_masks_without_regenerating_or_removing_points():
@@ -165,23 +208,34 @@ def test_shared_baseline_preserves_crop_points_masks_and_random_state(
 
 
 @pytest.mark.parametrize(
-    "argv, expected_fixed, expected_step",
+    "argv, expected_fixed, expected_step, expected_source, expected_pca_style",
     [
-        ([], (0.4, 0.3), None),
-        (["--mask-size", "0.2", "--mask-ratio", "0.6"], (0.2, 0.6), None),
-        (["--total-steps", "1000"], None, 0),
-        (["--total-steps", "1000", "--step", "50"], None, 50),
+        ([], (0.4, 0.3), None, None, None),
+        (["--white-background"], (0.4, 0.3), None, None, None),
+        (["--mask-size", "0.2", "--mask-ratio", "0.6"], (0.2, 0.6), None, None, None),
+        (["--total-steps", "1000"], None, 0, None, None),
+        (["--total-steps", "1000", "--step", "50"], None, 50, None, None),
+        (["--checkpoint", "example.pt"], (0.4, 0.3), None, "student", "sonata"),
+        (
+            [
+                "--checkpoint", "example.pt", "--backbone-source", "teacher",
+                "--pca-style", "utonia",
+            ],
+            (0.4, 0.3), None, "teacher", "utonia",
+        ),
     ],
 )
-def test_cli_forwards_fixed_or_progressive_masking_without_starting_server(
-    monkeypatch, argv, expected_fixed, expected_step
+def test_cli_forwards_masking_and_backbone_options_without_starting_server(
+    monkeypatch, argv, expected_fixed, expected_step, expected_source, expected_pca_style
 ):
     import augmentation
     import datasets
     import visualize_views
+    from visualization import backbone
 
     calls = {}
     schedule = object()
+    extractor = SimpleNamespace(in_channels=4)
     views, original = example_views()
     views["masked_global_views"] = []
     views["shared_input"] = original
@@ -217,16 +271,30 @@ def test_cli_forwards_fixed_or_progressive_masking_without_starting_server(
         assert data is views
         assert kwargs["original"] is original
         assert not kwargs["open_browser"]
+        assert kwargs["white_background"] == ("--white-background" in argv)
+        if expected_source:
+            assert kwargs["feature_extractor"] is extractor
+            assert kwargs["backbone_name"] == f"example.pt ({expected_source})"
+            assert kwargs.get("pca_style", "sonata") == expected_pca_style
+        else:
+            assert "feature_extractor" not in kwargs
         calls["served"] = True
+
+    def fake_load(checkpoint, *, source, **kwargs):
+        assert checkpoint.name == "example.pt"
+        calls["source"] = source
+        return extractor
 
     monkeypatch.setattr(augmentation, "NuScenesSSLViews", FakeViews)
     monkeypatch.setattr(
         augmentation, "MaskSchedule", make_schedule, raising=False
     )
     monkeypatch.setattr(datasets, "NuScenesKeyframeReader", FakeReader)
+    monkeypatch.setattr(backbone, "load_backbone", fake_load)
     monkeypatch.setattr(visualize_views, "serve_views", fake_serve)
     main([*argv, "--no-browser"])
     assert calls["served"]
+    assert calls.get("source") == expected_source
     if expected_fixed is not None:
         assert calls["config"] == {
             "grid_size": 0.1,
@@ -255,16 +323,112 @@ def test_cli_rejects_ambiguous_mask_configuration(argv):
     assert error.value.code == 2
 
 
-def test_local_server_supplies_data_and_offline_modules_without_exposing_project():
+@pytest.mark.parametrize(
+    "rgb_args, checkpoint_channels, expected_rgb",
+    [
+        ([], None, None),
+        (["--rgb"], None, {}),
+        (
+            ["--rgb", "--rgb-cache-dir", "rgb-cache", "--rgb-metadata-cache-dir", "metadata"],
+            None,
+            {"cache_dir": Path("rgb-cache"), "metadata_cache_dir": Path("metadata")},
+        ),
+        (["--checkpoint", "rgb.pt"], 7, {"cache_dir": "saved", "max_time_delta_us": 80_000}),
+        (
+            ["--checkpoint", "rgb.pt", "--rgb-cache-dir", "override"],
+            7,
+            {"cache_dir": Path("override"), "max_time_delta_us": 80_000},
+        ),
+        (["--checkpoint", "lidar.pt"], 4, None),
+    ],
+)
+@pytest.mark.parametrize("schedule_args", [[], ["--total-steps", "1000"]])
+def test_cli_forwards_rgb_and_all_rotation_overrides(
+    monkeypatch, rgb_args, checkpoint_channels, expected_rgb, schedule_args
+):
+    import augmentation
+    import datasets
+    import visualize_views
+    from visualization import backbone
+
+    calls = {}
     views, original = example_views()
-    server = create_server(views, original=original, port=0)
+    views.update(shared_input=original, masked_global_views=[])
+    item = {"point": original}
+    rotations = {
+        "yaw_probability": 0.9, "yaw_max_degrees": 150,
+        "roll_probability": 0.3, "roll_max_degrees": 5,
+        "pitch_probability": 0.4, "pitch_max_degrees": 7,
+    }
+
+    class FakeReader:
+        sample_tokens = ["sample"]
+
+        def __init__(self, dataroot, *, version, **kwargs):
+            calls["reader"] = kwargs
+
+        def __len__(self):
+            return 1
+
+        def read(self, token):
+            return item
+
+    class FakeViews:
+        def __init__(self, **kwargs):
+            calls["augment"] = kwargs
+
+        def __call__(self, data, **kwargs):
+            assert data is item
+            return views
+
+    monkeypatch.setattr(datasets, "NuScenesKeyframeReader", FakeReader)
+    monkeypatch.setattr(augmentation, "NuScenesSSLViews", FakeViews)
+    monkeypatch.setattr(
+        backbone, "load_backbone",
+        lambda *args, **kwargs: SimpleNamespace(
+            in_channels=checkpoint_channels, rgb_options={"cache_dir": "saved", "max_time_delta_us": 80_000}
+        ),
+    )
+    monkeypatch.setattr(visualize_views, "serve_views", lambda *args, **kwargs: None)
+    rotation_args = [
+        part for key, value in rotations.items()
+        for part in (f"--{key.replace('_', '-')}", str(value))
+    ]
+    main([*rgb_args, *schedule_args, *rotation_args, "--no-browser"])
+    assert calls["reader"] == ({} if expected_rgb is None else {"rgb": expected_rgb})
+    assert {key: calls["augment"][key] for key in rotations} == rotations
+
+
+@pytest.mark.parametrize("option", ["--rgb-cache-dir", "--rgb-metadata-cache-dir"])
+def test_cli_rgb_cache_flags_require_rgb(option, capsys):
+    with pytest.raises(SystemExit) as error:
+        main([option, "cache", "--no-browser"])
+    assert error.value.code == 2
+    assert "require --rgb" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("style", ["sonata", "utonia"])
+def test_cli_pca_style_requires_checkpoint(style, capsys):
+    with pytest.raises(SystemExit) as error:
+        main(["--pca-style", style, "--no-browser"])
+    assert error.value.code == 2
+    message = capsys.readouterr().err.splitlines()[-1]
+    assert "--pca-style" in message and "--checkpoint" in message
+
+
+@pytest.mark.parametrize("white_background", [False, True])
+def test_local_server_supplies_data_and_offline_modules_without_exposing_project(white_background):
+    views, original = example_views()
+    server = create_server(views, original=original, port=0, white_background=white_background)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     url = f"http://127.0.0.1:{server.server_port}"
     try:
         with urlopen(f"{url}/api/views", timeout=5) as response:
             assert response.headers.get_content_type() == "application/json"
-            assert json.load(response)["views"][1]["name"] == "Global 0 (principal)"
+            payload = json.load(response)
+            assert payload["views"][1]["name"] == "Global 0 (principal)"
+            assert payload.get("white_background", False) is white_background
         for path, content_type in (
             ("/", "text/html"),
             ("/viewer.js", "text/javascript"),
@@ -282,3 +446,114 @@ def test_local_server_supplies_data_and_offline_modules_without_exposing_project
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_viewer_serves_requests_while_browser_launcher_is_waiting(monkeypatch):
+    import visualize_views
+
+    views, original = example_views()
+    server = create_server(views, original=original, port=0)
+    url = f"http://127.0.0.1:{server.server_port}/"
+    browser_opened = Event()
+    release_browser = Event()
+    server_started = Event()
+    serve_forever = server.serve_forever
+
+    def blocking_open(address):
+        assert address == url
+        browser_opened.set()
+        release_browser.wait(timeout=10)
+
+    def start_serving():
+        server_started.set()
+        serve_forever()
+
+    monkeypatch.setattr(visualize_views, "create_server", lambda *a, **kw: server)
+    monkeypatch.setattr(visualize_views.webbrowser, "open", blocking_open)
+    monkeypatch.setattr(server, "serve_forever", start_serving)
+    thread = Thread(target=visualize_views.serve_views, args=(views,), daemon=True)
+    thread.start()
+    try:
+        assert browser_opened.wait(timeout=5)
+        with urlopen(url, timeout=5) as response:
+            assert response.status == 200
+    finally:
+        release_browser.set()
+        if server_started.wait(timeout=5):
+            server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("style", [None, "utonia"])
+def test_feature_colors_follow_voxel_rows_and_reuse_inference(style):
+    views, original = example_views()
+    sampled = {
+        **original,
+        "origin_coord": original["coord"][::-1].copy(),
+        "grid_coord": np.array([[0, 0, 0], [30, 30, 30]]),
+        "grid_size": 0.1,
+    }
+    views["shared_input"] = sampled
+    calls = []
+
+    def extract(point):
+        assert point is sampled
+        calls.append(point)
+        return np.array([[1, 0, 0], [0, 1, 0]], dtype=np.float32)
+
+    options = {} if style is None else {"pca_style": style}
+    server = create_server(
+        views, original=original, port=0, feature_extractor=extract,
+        backbone_name="test model", **options,
+    )
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}"
+
+    def get(path):
+        with urlopen(url + path, timeout=5) as response:
+            return json.load(response)
+
+    try:
+        payload = get("/api/views")
+        assert payload["meta"]["backbone"] == "test model"
+        assert payload["views"][1]["features"] is True
+        assert "features" not in payload["views"][0]
+        assert not calls
+
+        first = get("/api/features?view=1&point=0")["colors"]
+        projection = get("/api/features?view=1")
+        second = get("/api/features?view=1&point=1")["colors"]
+        assert len(calls) == 1
+        np.testing.assert_array_equal(first, second[::-1])
+        assert first[0][0] > first[1][0]
+        assert projection["channels"] == 3
+        assert projection["style"] == (style or "sonata")
+        assert np.shape(projection["colors"]) == (2, 3)
+        assert projection["colors"][0] != projection["colors"][1]
+        assert get("/api/features?view=1") == projection
+
+        for query, status in [
+            ("view=0", 404), ("view=1&point=2", 400), ("view=1&view=2", 400),
+        ]:
+            with pytest.raises(HTTPError) as error:
+                get(f"/api/features?{query}")
+            assert error.value.code == status
+            with error.value as response:
+                assert json.load(response)["error"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_utonia_pca_blends_the_outdoor_component_groups():
+    from visualization.feature_colors import pca_colors
+
+    # Distinct axis variances fix the component order, and the viewer fixes signs.
+    axes = np.diag(np.arange(12, 0, -1, dtype=np.float32))
+    features = np.concatenate((axes, -axes), axis=0)
+    rgb = 0.4 * features[:, :3] + 0.2 * features[:, 3:6] + 0.4 * features[:, 9:12]
+    expected = (rgb - rgb.min(axis=0)) / np.ptp(rgb, axis=0)
+    np.testing.assert_allclose(pca_colors(features, style="utonia"), expected, atol=1e-6)

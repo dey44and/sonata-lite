@@ -31,8 +31,12 @@ def sinkhorn_knopp(scores, temperature, num_iter: int = 3):
         raise ValueError("Sinkhorn expects [rows, prototypes] scores")
     if temperature <= 0 or num_iter < 1:
         raise ValueError("temperature and num_iter must be positive")
-    # First we divide by temperature
-    values = scores.detach().float() / temperature
+    # Own one FP32 working buffer even when scores are already FP32. Teacher
+    # logits may be reused by another loss branch, so never normalize them in
+    # place. Subsequent operations reuse this buffer to avoid several temporary
+    # [matched_rows, prototypes] matrices at large point-cloud batch sizes.
+    values = scores.detach().to(dtype=torch.float32, copy=True)
+    values.div_(temperature)
 
     # We count the total number of voxels, and return the actual values if there are none elements.
     count = torch.tensor(values.shape[0], device=values.device, dtype=torch.long)
@@ -47,7 +51,8 @@ def sinkhorn_knopp(scores, temperature, num_iter: int = 3):
     if _distributed():
         dist.all_reduce(maximum, op=dist.ReduceOp.MAX)
     tiny = torch.finfo(torch.float32).tiny
-    q = (values - maximum).exp().clamp_min_(tiny).t()
+    values.sub_(maximum).exp_().clamp_min_(tiny)
+    q = values.t()
 
     # Then we divide the entire tensor by the total sum.
     total = q.sum()
@@ -62,11 +67,12 @@ def sinkhorn_knopp(scores, temperature, num_iter: int = 3):
         row_mass = q.sum(dim=1, keepdim=True)
         if _distributed():
             dist.all_reduce(row_mass)
-        q = q / row_mass.clamp_min(tiny) / k
-        q = q / q.sum(dim=0, keepdim=True).clamp_min(tiny) / n
+        q.div_(row_mass.clamp_min_(tiny)).div_(k)
+        column_mass = q.sum(dim=0, keepdim=True)
+        q.div_(column_mass.clamp_min_(tiny)).div_(n)
 
     # At the end, we multiply each value by n and apply again the transpose.
-    return (q * n).t().contiguous()
+    return q.mul_(n).t().contiguous()
 
 
 def up_cast(point, levels: int = 2):
@@ -219,7 +225,7 @@ def matched_distillation_loss(
         world_size = dist.get_world_size()
     # Keep an autograd path through every enabled student branch even when
     # this rank has no matched rows (important for DDP and empty crops).
-    loss = (totals[valid] / counts[valid]).sum() + student_scores.sum() * 0.0
+    loss = (totals[valid] / counts[valid]).sum() + student_scores.sum(dtype=torch.float32) * 0.0
     if global_views.item():
         loss = loss * world_size / global_views
     return DistillationResult(loss, counts.sum().detach(), local_views.detach())

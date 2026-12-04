@@ -101,12 +101,19 @@ class RandomFlip:
 
 class RandomJitter:
     def __init__(self, sigma=0.01, clip=0.05):
-        assert clip > 0
-        self.sigma = sigma
-        self.clip = clip
+        for name, value, allow_zero in (("sigma", sigma, True), ("clip", clip, False)):
+            if (
+                isinstance(value, (bool, np.bool_))
+                or not isinstance(value, Real)
+                or not np.isfinite(value)
+                or (value < 0 if allow_zero else value <= 0)
+            ):
+                raise ValueError(f"{name} must be finite and {'nonnegative' if allow_zero else 'positive'}")
+        self.sigma = float(sigma)
+        self.clip = float(clip)
 
     def __call__(self, data_dict):
-        if "coord" in data_dict:
+        if "coord" in data_dict and self.sigma > 0:
             jitter = np.clip(
                 self.sigma * np.random.randn(data_dict["coord"].shape[0], 3),
                 -self.clip,
@@ -135,6 +142,9 @@ class GridSample:
         "strength",
         "feat",
         "color",
+        "color_valid",
+        "color_dropped",
+        "point_timestamps_us",
         "normal",
         "segment",
         "instance",

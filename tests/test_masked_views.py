@@ -87,7 +87,8 @@ def test_mask_ratio_endpoints(ratio):
 def test_tiny_cloud_preserves_upstream_floor_without_forcing_one_mask():
     generator = MaskedViewsGenerator(mask_ratio=0.3)
     mask, patch_id = generator.generate_mask(
-        np.array([[12, -8, 2]], dtype=np.float32), np.array([1], dtype=np.int64)
+        np.array([[12, -8, 2]], dtype=np.float32), np.array([1], dtype=np.int64),
+        mask_size=generator.mask_size, mask_ratio=generator.mask_ratio,
     )
     np.testing.assert_array_equal(mask, [False])
     np.testing.assert_array_equal(patch_id, [0])
@@ -100,9 +101,13 @@ def test_patch_lattice_uses_each_views_minimum_coordinate():
     generator = MaskedViewsGenerator(mask_size=0.25, mask_ratio=0.5)
     offset = np.array([3], dtype=np.int64)
     np.random.seed(42)
-    mask, ids = generator.generate_mask(coord, offset)
+    mask, ids = generator.generate_mask(
+        coord, offset, mask_size=generator.mask_size, mask_ratio=generator.mask_ratio,
+    )
     np.random.seed(42)
-    other_mask, other_ids = generator.generate_mask(translated, offset)
+    other_mask, other_ids = generator.generate_mask(
+        translated, offset, mask_size=generator.mask_size, mask_ratio=generator.mask_ratio,
+    )
     np.testing.assert_array_equal(mask, other_mask)
     np.testing.assert_array_equal(ids, other_ids)
 
@@ -204,8 +209,9 @@ def test_progressive_ratio_reaches_actual_patch_selection_at_rounding_boundary()
     coord[:, 0] = np.arange(18)
     generator = MaskedViewsGenerator(mask_schedule=MaskSchedule(2000))
     # All 18 sites stay in separate cubes throughout the size schedule.
-    for step, expected_count in ((0, 5), (22, 7), (99, 12), (2000, 12)):
-        mask, ids = generator.generate_mask(coord, np.array([18]), step=step)
+    for step, expected_count in ((0, 5), (22, 7), (99, 12), (1999, 12)):
+        view = generator([{"coord": coord}], step=step)[0]
+        mask, ids = view["mask"], view["patch_id"]
         assert len(np.unique(ids)) == 18
         assert mask.sum() == expected_count
 

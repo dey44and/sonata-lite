@@ -1,5 +1,7 @@
 """NumPy augmentations and Sonata inspired views for LiDAR SSL."""
 
+from .features import build_input_features
+from .color_dropout import RGBDropout
 from .masking import MaskedViewsGenerator
 from .schedule import MaskSchedule
 from .transforms import (
@@ -23,4 +25,6 @@ __all__ = [
     "RandomJitter",
     "RandomRotate",
     "RandomScale",
+    "RGBDropout",
+    "build_input_features",
 ]

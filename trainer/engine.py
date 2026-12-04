@@ -1,12 +1,17 @@
 """Single-GPU Sonata-style pretraining, with resumable planned data steps.
 
 Reference orchestration: Pointcept Sonata v1m1 (commit 96e109d).
-The optimizer, checkpoint format, and generic buffer EMA are project adapters.
+The optimizer, checkpoint format, and LitePT BN-buffer EMA are project adapters.
 """
 
 import copy
+import errno
+import hashlib
 import json
+import os
 import random
+import shutil
+import tempfile
 import warnings
 from contextlib import nullcontext
 from pathlib import Path
@@ -55,6 +60,28 @@ class SSLTrainer:
             raise RuntimeError("SSLTrainer currently supports one process/GPU; DDP is not wired yet")
         self.model = (build_model(config["model"]) if model is None else model).to(self.device)
         self.dataset = build_dataset(config["dataset"]) if dataset is None else dataset
+        feature_dim = getattr(self.dataset, "feature_dim", None)
+        model_input_dim = config.get("model", {}).get("backbone", {}).get("in_channels")
+        if feature_dim is not None and model_input_dim is not None and feature_dim != model_input_dim:
+            raise ValueError(
+                f"dataset produces {feature_dim} input channels but backbone.in_channels={model_input_dim}; "
+                "enable dataset.rgb for seven-channel XYZ+intensity+RGB inputs"
+            )
+        self.dataset_size = len(self.dataset)
+        self.batches_per_epoch = StepBatchSampler(
+            self.dataset_size, config.get("batch_size", 2), self.total_steps,
+            seed=self.seed, drop_last=config.get("drop_last", False),
+        ).batches_per_epoch
+        tokens = getattr(self.dataset, "sample_tokens", None)
+        self._dataset_fingerprint = (
+            hashlib.sha256(json.dumps(list(tokens), separators=(",", ":")).encode()).hexdigest()
+            if tokens is not None else None
+        )
+        self.save_every_epoch = config.get("save_every_epoch", True)
+        if not isinstance(self.save_every_epoch, bool):
+            raise ValueError("save_every_epoch must be a boolean")
+        self._stop_requested = False
+        self._stop_reason = None
         optimizer_cfg = dict(config.get("optimizer", {}))
         optimizer_type = optimizer_cfg.pop("type", "AdamW")
         if optimizer_type != "AdamW":
@@ -140,6 +167,29 @@ class SSLTrainer:
             generator=generator, pin_memory=self.device.type == "cuda", **options,
         )
 
+    def request_stop(self, reason="requested"):
+        """Defer a requested stop until a batch finishes; never save in a handler."""
+        if not self._stop_requested:
+            self._stop_reason = str(reason)
+            self._stop_requested = True
+
+    def _check_stop_file(self, stop_file):
+        if stop_file is not None and Path(stop_file).exists():
+            self.request_stop(f"stop file: {stop_file}")
+
+    def data_progress(self):
+        """Describe the next data batch, independently of AMP-skipped updates."""
+        completed_epochs, batches_into_epoch = divmod(self.global_step, self.batches_per_epoch)
+        return {
+            "dataset_size": self.dataset_size,
+            "dataset_fingerprint": self._dataset_fingerprint,
+            "batch_size": self.config.get("batch_size", 2),
+            "drop_last": self.config.get("drop_last", False),
+            "batches_per_epoch": self.batches_per_epoch,
+            "completed_epochs": completed_epochs,
+            "batches_into_epoch": batches_into_epoch,
+        }
+
     def train_step(self, batch):
         step = int(batch["step"])
         if step != self.global_step:
@@ -215,6 +265,8 @@ class SSLTrainer:
             "format_version": 3, "config": self.config,
             "global_step": self.global_step, "optimizer_steps": self.optimizer_steps,
             "lr_scheduler_steps": self.lr_scheduler_steps,
+            "data_progress": self.data_progress(),
+            "stop_reason": self._stop_reason,
             "wandb": {"run_id": self.wandb_run_id},
             "model": self.model.state_dict(), "optimizer": self.optimizer.state_dict(),
             "scaler": self.scaler.state_dict(),
@@ -224,9 +276,43 @@ class SSLTrainer:
                     "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None},
         }
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + ".tmp")
-        torch.save(state, temporary)
-        temporary.replace(path)
+        fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                torch.save(state, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return path
+
+    def _archive_epoch_checkpoint(self, latest):
+        """Retain a complete epoch snapshot without serializing the state twice.
+
+        Subsequent atomic replacements of last.pt leave this inode untouched.
+        A copy fallback supports checkpoint subdirectories on another filesystem.
+        """
+        epoch = self.global_step // self.batches_per_epoch
+        path = self.output_dir / "checkpoints" / f"epoch_{epoch:04d}.pt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+        os.close(fd)
+        temporary = Path(name)
+        try:
+            temporary.unlink()
+            try:
+                os.link(latest, temporary)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                shutil.copyfile(latest, temporary)
+                with temporary.open("rb+") as stream:
+                    os.fsync(stream.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
         return path
 
     def load_checkpoint(self, path):
@@ -241,6 +327,17 @@ class SSLTrainer:
                              ("gradient_clip", 3.0)):
             if state["config"].get(key, default) != self.config.get(key, default):
                 raise ValueError(f"Resume configuration differs for {key}")
+        # The deterministic sampler needs the same ordered dataset, not just
+        # the same config path. Older checkpoints lack this additive metadata.
+        progress = state.get("data_progress")
+        if progress is not None:
+            expected = self.data_progress()
+            for key in ("dataset_size", "dataset_fingerprint", "batch_size", "drop_last", "batches_per_epoch"):
+                if progress.get(key) != expected[key]:
+                    raise ValueError(f"Resume data_progress differs for {key}")
+            epoch, within_epoch = divmod(state["global_step"], self.batches_per_epoch)
+            if progress.get("completed_epochs") != epoch or progress.get("batches_into_epoch") != within_epoch:
+                raise ValueError("Checkpoint data_progress disagrees with global_step")
         scheduler_state = state.get("lr_scheduler")
         scheduler_steps = 0
         if self.lr_scheduler is not None:
@@ -278,7 +375,7 @@ class SSLTrainer:
         if rng["cuda"] is not None and torch.cuda.is_available():
             torch.cuda.set_rng_state_all(rng["cuda"])
 
-    def run(self, *, stop_after=None):
+    def run(self, *, stop_after=None, stop_file=None):
         (self.output_dir / "config.json").write_text(json.dumps(self.config, indent=2) + "\n")
         stop = self.total_steps if stop_after is None else min(
             self.total_steps, self.global_step + stop_after
@@ -288,25 +385,51 @@ class SSLTrainer:
         history = []
         log_every = int(self.config.get("log_every", 10))
         save_every = int(self.config.get("save_every", 1000))
+        if save_every < 1:
+            raise ValueError("save_every must be positive")
         logger = WandbLogger(self.config, self.output_dir, run_id=self.wandb_run_id)
         succeeded = False
         try:
             logger.start()
             self.wandb_run_id = logger.run_id
-            loader = self.make_loader()
-            for batch in loader:
+            self._check_stop_file(stop_file)
+            iterator = iter(self.make_loader()) if not self._stop_requested else iter(())
+            last_saved_step = None
+            while self.global_step < stop:
+                self._check_stop_file(stop_file)
+                if self._stop_requested:
+                    break
+                try:
+                    batch = next(iterator)
+                except StopIteration:
+                    break
+                # A warning can arrive while waiting on the input workers.
+                self._check_stop_file(stop_file)
+                if self._stop_requested:
+                    break
                 metrics = self.train_step(batch)
+                self._check_stop_file(stop_file)
                 with (self.output_dir / "metrics.jsonl").open("a") as stream:
                     stream.write(json.dumps(metrics) + "\n")
-                if metrics["step"] % log_every == 0 or self.global_step == stop:
+                final = self.global_step >= stop or self._stop_requested
+                if metrics["step"] % log_every == 0 or final:
                     print(json.dumps(metrics), flush=True)
-                logger.log(metrics, final=self.global_step == stop)
+                logger.log(metrics, final=final)
                 history.append(metrics)
-                if self.global_step % save_every == 0:
-                    self.save_checkpoint()
-                if self.global_step >= stop:
+                epoch_boundary = self.global_step % self.batches_per_epoch == 0
+                if self.global_step % save_every == 0 or (self.save_every_epoch and epoch_boundary):
+                    latest = self.save_checkpoint()
+                    last_saved_step = self.global_step
+                    if self.save_every_epoch and epoch_boundary:
+                        self._archive_epoch_checkpoint(latest)
+                if final:
                     break
-            self.save_checkpoint()
+            if last_saved_step != self.global_step:
+                self.save_checkpoint()
+            if self._stop_requested:
+                print(json.dumps({"event": "checkpoint_stop", "reason": self._stop_reason,
+                                  "global_step": self.global_step,
+                                  "checkpoint": str(self.output_dir / "last.pt")}), flush=True)
             succeeded = True
             return history
         finally:

@@ -249,10 +249,14 @@ def test_step_sampler_covers_epochs_and_resumes_exactly(drop_last, batches_per_e
         assert sorted(first_epoch) == list(range(5))
 
 
-def test_loader_prefetch_and_worker_count_preserve_planned_batches(keyframes):
+@pytest.mark.parametrize("mask_jitter", [0.0, 0.05])
+def test_loader_prefetch_and_worker_count_preserve_planned_batches(keyframes, mask_jitter):
     dataset = NuScenesSSLDataset(
         keyframes,
-        augmentation=augmentation(mask_schedule=MaskSchedule(total_steps=8)),
+        augmentation=augmentation(
+            mask_schedule=MaskSchedule(total_steps=8),
+            mask_jitter=mask_jitter, mask_jitter_clip=0.1,
+        ),
         seed=45,
     )
 
@@ -277,6 +281,7 @@ def test_loader_prefetch_and_worker_count_preserve_planned_batches(keyframes):
                     torch.testing.assert_close(expected[group][key], actual[group][key], rtol=0, atol=0)
     for expected, actual in zip(reference[2:], resumed):
         assert expected["step"] == actual["step"]
-        torch.testing.assert_close(
-            expected["masked_global"]["mask"], actual["masked_global"]["mask"]
-        )
+        for group in ("global", "masked_global", "local"):
+            for key, value in expected[group].items():
+                if isinstance(value, torch.Tensor):
+                    torch.testing.assert_close(value, actual[group][key], rtol=0, atol=0)
