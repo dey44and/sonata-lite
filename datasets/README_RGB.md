@@ -188,7 +188,7 @@ Prepare a small review sample first:
 .venv/bin/python scripts/prepare_nuscenes_rgb.py \
   --config configs/nuscenes_ssl_litept_s_rgb_mig71.json \
   --version v1.0-mini --split mini_train --max-samples 3 \
-  --report reports/rgb-mini-coverage.json \
+  --report reports/sampling_coverage/rgb-mini-coverage.json \
   --ply-dir /projects/nedevschi/andreii/sonata-lite/rgb_cache/inspection
 ```
 

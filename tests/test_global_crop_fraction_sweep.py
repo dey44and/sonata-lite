@@ -7,9 +7,27 @@ from pathlib import Path
 import pytest
 
 from experiments.nuscenes_av2_mixture.global_crop_fraction_sweep.compare import (
+    compare_reports,
     rebin_statistics,
     validate_reports,
 )
+
+
+def test_optional_temporal_metadata_does_not_become_a_spatial_record(baseline):
+    reports = {}
+    for label in LABELS:
+        report = deepcopy(baseline)
+        low = float(label.split("-")[0])
+        for source in report["training_dataset_config"]["sources"]:
+            source["dataset"]["augmentation"]["global_view_scale"] = [low, 1.]
+        for plan in report["plans"].values():
+            plan["global_view_scale"] = [low, 1.]
+        reports[label] = report
+    original = compare_reports(reports)
+    for report in reports.values():
+        for source in report["sources"].values():
+            source["temporal"] = {"observed_frames": 2100, "actual_sweeps_histogram": {"1": 2100}}
+    assert compare_reports(reports) == original
 
 
 FINE_EDGES = [0, 5, 10, 20, 40, 60, 80, 120, 200, None]
@@ -125,7 +143,7 @@ def test_rebin_rejects_gaps_and_unaccounted_counts():
 
 @pytest.fixture(scope="module")
 def baseline():
-    path = Path(__file__).resolve().parents[1] / "reports/nuscenes-av2-view-spatial-coverage.json"
+    path = Path(__file__).resolve().parents[1] / "reports/sampling_coverage/nuscenes-av2-view-spatial-coverage.json"
     return json.loads(path.read_text())
 
 

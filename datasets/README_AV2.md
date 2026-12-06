@@ -89,7 +89,7 @@ Inspect the full preparation scope without writing color caches:
 ```bash
 .venv/bin/python scripts/prepare_av2_rgb.py \
   --config configs/nuscenes_av2_ssl_rgb_b64.json --dry-run \
-  --report /projects/nedevschi/andreii/sonata-lite/reports/av2-rgb-cache/plan.json
+  --report /projects/nedevschi/andreii/sonata-lite/reports/sampling_coverage/raw/av2-rgb-cache/plan.json
 ```
 
 Submit the CPU-only preparation job manually:
@@ -101,7 +101,7 @@ sbatch slurm/prepare_av2_rgb.sbatch
 The launcher requests 16 CPUs, 128 GB host RAM and two days, with **no GPU**.
 It writes logs under `/projects/nedevschi/andreii/sonata-lite/logs` and a JSON
 summary plus per-scan JSONL progress under
-`/projects/nedevschi/andreii/sonata-lite/reports/av2-rgb-cache/job-<jobid>.*`.
+`/projects/nedevschi/andreii/sonata-lite/reports/sampling_coverage/raw/av2-rgb-cache/job-<jobid>.*`.
 Two days is the requested allocation limit, not a measured runtime estimate.
 The initial cache entries suggest roughly 100 GB for all scans; this remains a
 rough compression estimate. Reserve approximately 200 GB rather than writing
@@ -123,7 +123,7 @@ and spawned workers. Three real training scans from different logs had
 preparation check reused all three entries. Both mixed input reports were also
 regenerated with the ring-only configuration and retained exact spawned-worker
 parity. These bounded checks do not constitute a complete training cache; see
-[ring-cache validation](../reports/av2-ring-cache-validation.json) for the scope.
+[ring-cache validation](../reports/sampling_coverage/av2-ring-cache-validation.json) for the scope.
 The first bulk attempt exposed the earlier nonnegative-offset assumption. The
 signed-offset fix also passed a real check on that scan: all 98,669 points,
 including 487 negative offsets, were retained and correctly cached.
@@ -160,10 +160,10 @@ and pooled point coverage are different statistics; both are retained in the
 reports. Projection availability measures accepted RGB assignments and does not
 measure their photometric or geometric alignment accuracy.
 
-See the [comparison tables](../reports/nuscenes-av2-rgb-coverage.md),
-[per-band CSV](../reports/nuscenes-av2-rgb-coverage.csv),
-[complete sampled report](../reports/nuscenes-av2-rgb-coverage.json), and
-[AV2 census](../reports/av2-rgb-census.json).
+See the [comparison tables](../reports/sampling_coverage/nuscenes-av2-rgb-coverage.md),
+[per-band CSV](../reports/sampling_coverage/nuscenes-av2-rgb-coverage.csv),
+[complete sampled report](../reports/sampling_coverage/nuscenes-av2-rgb-coverage.json), and
+[AV2 census](../reports/sampling_coverage/av2-rgb-census.json).
 
 Reproduce the CPU comparison with:
 
@@ -275,20 +275,29 @@ and 11.31%, respectively. Later draws resample crop choices; these are per-draw
 retention probabilities averaged over the measured cohort, not permanently
 excluded scene regions.
 
-See the [spatial tables](../reports/nuscenes-av2-view-spatial-coverage.md),
-[CSV](../reports/nuscenes-av2-view-spatial-coverage.csv),
-[plot](../reports/nuscenes-av2-view-spatial-coverage.png), and
-[sampled report](../reports/nuscenes-av2-view-spatial-coverage.json).
+See the [spatial tables](../reports/sampling_coverage/nuscenes-av2-view-spatial-coverage.md),
+[CSV](../reports/sampling_coverage/nuscenes-av2-view-spatial-coverage.csv),
+[plot](../reports/sampling_coverage/nuscenes-av2-view-spatial-coverage.png), and
+[sampled report](../reports/sampling_coverage/nuscenes-av2-view-spatial-coverage.json).
 
 The follow-up [global-fraction comparison](../experiments/nuscenes_av2_mixture/global_crop_fraction_sweep/README.md)
 uses ego bins 0–20, 20–40, 40–60 and >=60 m with fractions 0.4–1.0, 0.6–1.0 and
-0.8–1.0. Its [tables](../reports/nuscenes-av2-global-crop-fractions.md) report both
+0.8–1.0. Its [tables](../reports/sampling_coverage/nuscenes-av2-global-crop-fractions.md) report both
 selected-point distributions and unique per-band scene coverage for globals,
 locals and their unions.
 
+The [paired two-sweep study](../experiments/nuscenes_av2_mixture/two_sweep_density/README.md)
+adds the preceding approximately 50 ms nuScenes sweep while keeping locals
+current-frame-only. It uses 2,037 eligible matched nuScenes anchors and the same
+2,100 AV2 scans across all three global-fraction settings. Two nuScenes sweeps
+produce about 26,546 occupied cells at 0.1 m, compared with 16,254 for one sweep
+and 66,485 for AV2. The [tables](../reports/sampling_coverage/nuscenes-two-sweep-av2-spatial.md)
+separate density, selected-point distributions, aggregate retention and exact
+overall current-only local retention.
+
 ## Density observations
 
-The [geometry report](../reports/nuscenes-av2-density.json) samples six training
+The [geometry report](../reports/sampling_coverage/nuscenes-av2-density.json) samples six training
 anchors per dataset. nuScenes one/four-sweep modes use the same anchors. Values
 below are medians, with occupancy measured within an 80 m XY radius on a 0.1 m
 grid. RGB was disabled for this geometry-only inspection.
@@ -313,7 +322,7 @@ Reproduce the geometry inspection without training:
 
 ```bash
 .venv/bin/python scripts/inspect_outdoor_density.py \
-  --samples 6 --report reports/nuscenes-av2-density.json
+  --samples 6 --report reports/sampling_coverage/nuscenes-av2-density.json
 ```
 
 ## Prepared input configurations

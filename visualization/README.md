@@ -86,6 +86,49 @@ controls retain the viewer defaults unless supplied.
 use their existing fractional budgets, and later voxelization can reduce the
 final counts. The raw and shared entries show their complete point populations.
 
+## Compare nuScenes and AV2 with a 32k crop cap
+
+Two CPU/RGB launchers set `--max-points 32768` explicitly. Run each in a
+separate terminal from the repository root:
+
+```bash
+bash visualization/launch_nuscenes_32k.sh
+```
+
+```bash
+bash visualization/launch_av2_32k.sh
+```
+
+Forward ports **8765** (nuScenes) and **8766** (AV2) in VS Code, then open the
+corresponding local URLs. Choose **Current sweep**, **Global 0 (principal)** or
+**Global 1**, and **Camera RGB** to inspect the crop coverage. **Original** and
+**Shared** remain uncapped, so changing the crop cap does not change those views.
+
+The nuScenes sample is training scene **scene-0252**, token
+`9a6448ab32d64f7e8efcb39959d4f21f`, with cars, pedestrians and trucks. The AV2
+training sample uses the token in the preceding section. Both start with one
+native scan, 0.1 m voxels, seed 42, mask width 2 m and mask ratio 0.7. Other
+augmentations retain the viewer defaults; these commands do not automatically
+load a training augmentation config or change its 16k crop cap.
+
+The cap is an upper bound before the crop fraction and final voxelization,
+rather than a fixed point count. This nuScenes scan has 18,365 shared voxels,
+so it cannot produce a 32,768-point crop. The AV2 scan has 69,246 shared voxels
+and shows a larger change. Local-view budgets also increase with the cap;
+their existing fraction range remains 0.1–0.4.
+
+Additional CLI arguments are forwarded. To compare the original 16k budget
+with the same sample and seed in another viewer, for example:
+
+```bash
+bash visualization/launch_nuscenes_32k.sh --max-points 16384 --port 8767
+bash visualization/launch_av2_32k.sh --max-points 16384 --port 8768
+```
+
+Keep each server running while using its browser tab. These RGB-only commands
+need no cluster GPU. The bounded CLI/payload checks are recorded in
+[`viewer-32k-scenes.json`](../reports/sampling_coverage/viewer-32k-scenes.json).
+
 ## Compare one and four sweeps
 
 The CLI viewer includes a **Sweeps** dropdown with **Current sweep** and
